@@ -21,8 +21,8 @@ impl Default for SystemStatus {
             time_text: "12:00".to_string(),
             date_text: "Mon Jan 01".to_string(),
             battery_percent: None,
-            on_ac_power: true,
-            network_connected: true,
+            on_ac_power: false,
+            network_connected: false,
         }
     }
 }
@@ -188,7 +188,7 @@ impl TopPanel {
             .map(|ws| ws.layout.as_str())
             .unwrap_or("BSP");
         let layout_text = format_layout_badge(active_layout_str).to_string();
-        let layout_w = (layout_text.len() as f32 * 7.5 + 18.0).max(48.0);
+        let layout_w = (layout_text.chars().count() as f32 * 7.5 + 18.0).max(48.0);
         let layout_badge = RectF::new(x, pad_y, x + layout_w, pad_y + pill_h);
         hit_regions.push(HitRegion::new(layout_badge, ShellCommand::CycleLayout));
         x += layout_w + 6.0;
@@ -197,19 +197,13 @@ impl TopPanel {
             let pw = 56.0;
             let pr = RectF::new(x, pad_y, x + pw, pad_y + pill_h);
             hit_regions.push(HitRegion::new(pr, ShellCommand::TogglePause));
+            x += pw + 6.0;
             Some(pr)
         } else {
             None
         };
 
-        // --- Center section: Clock & Date (toggles Drawer) ---
-        let clock_label = format!("{}  {}", status.time_text, status.date_text);
-        let clock_w = (clock_label.len() as f32 * 7.2 + 20.0).max(140.0);
-        let clock_left = ((w - clock_w) * 0.5).max(x + 8.0);
-        let clock_rect = RectF::new(clock_left, pad_y, clock_left + clock_w, pad_y + pill_h);
-        hit_regions.push(HitRegion::new(clock_rect, ShellCommand::ToggleDrawer));
-
-        // --- Right section: Drawer trigger + Win11 System Status Cluster + Active Title ---
+        // --- Right section: Drawer trigger + Win11 System Status Cluster ---
         let mut rx = w - 8.0;
 
         let drawer_w = 34.0;
@@ -232,7 +226,7 @@ impl TopPanel {
                 } else {
                     format!("BAT {}%", pct)
                 };
-                let bw = (lbl.len() as f32 * 6.8 + 12.0).max(56.0);
+                let bw = (lbl.chars().count() as f32 * 6.8 + 12.0).max(56.0);
                 let br = RectF::new(rx - bw, pad_y, rx, pad_y + pill_h);
                 rx -= bw + 4.0;
                 (Some(br), lbl)
@@ -244,9 +238,10 @@ impl TopPanel {
         let volume_label = if state.muted {
             "MUTE".to_string()
         } else {
-            format!("VOL {}%", (state.master_volume * 100.0).round() as u32)
+            let pct = (state.master_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+            format!("VOL {}%", pct)
         };
-        let vol_w = (volume_label.len() as f32 * 6.8 + 12.0).max(58.0);
+        let vol_w = (volume_label.chars().count() as f32 * 6.8 + 12.0).max(58.0);
         let volume_rect = RectF::new(rx - vol_w, pad_y, rx, pad_y + pill_h);
         rx -= vol_w + 4.0;
 
@@ -257,9 +252,10 @@ impl TopPanel {
         rx -= bt_w + 4.0;
 
         // Wi-Fi / Airplane / Network
+        let network_online = qs.wifi_enabled || qs.network_connected || status.network_connected;
         let (network_label, network_active) = if qs.airplane_mode {
             ("AIR".to_string(), false)
-        } else if qs.wifi_enabled {
+        } else if network_online {
             let lbl = if qs.wifi_label.is_empty() {
                 "Wi-Fi".to_string()
             } else {
@@ -269,7 +265,7 @@ impl TopPanel {
         } else {
             ("OFF".to_string(), false)
         };
-        let net_w = (network_label.len() as f32 * 6.8 + 14.0).max(46.0);
+        let net_w = (network_label.chars().count() as f32 * 6.8 + 14.0).max(46.0);
         let network_rect = RectF::new(rx - net_w, pad_y, rx, pad_y + pill_h);
         rx -= net_w + 4.0;
 
@@ -285,11 +281,29 @@ impl TopPanel {
 
         let cluster_left = rx + 4.0;
         let status_cluster_rect = RectF::new(cluster_left, pad_y, cluster_right, pad_y + pill_h);
-        hit_regions.push(HitRegion::new(status_cluster_rect, ShellCommand::ToggleDrawer));
-        rx -= 6.0;
+        hit_regions.push(HitRegion::new(
+            status_cluster_rect,
+            ShellCommand::ToggleDrawer,
+        ));
 
-        let title_left = (clock_rect.right + 12.0).min(rx);
-        let title_rect = RectF::new(title_left, pad_y, rx.max(title_left), pad_y + pill_h);
+        // --- Center section: Clock & Date (clamped between left pills and right cluster) ---
+        let clock_label = format!("{}  {}", status.time_text, status.date_text);
+        let min_clock_left = x + 8.0;
+        let max_clock_right = (cluster_left - 8.0).max(min_clock_left);
+        let available_center_w = (max_clock_right - min_clock_left).max(0.0);
+        let ideal_clock_w = (clock_label.chars().count() as f32 * 7.2 + 20.0).max(140.0);
+        let clock_w = ideal_clock_w.min(available_center_w);
+        let max_clock_left = (max_clock_right - clock_w).max(min_clock_left);
+        let clock_left = ((w - clock_w) * 0.5).clamp(min_clock_left, max_clock_left);
+        let clock_rect = RectF::new(clock_left, pad_y, clock_left + clock_w, pad_y + pill_h);
+        if clock_w > 12.0 {
+            hit_regions.push(HitRegion::new(clock_rect, ShellCommand::ToggleDrawer));
+        }
+
+        // --- Active Window Title (placed between clock and status cluster if space permits) ---
+        let title_left = clock_rect.right + 10.0;
+        let title_right = (cluster_left - 10.0).max(title_left);
+        let title_rect = RectF::new(title_left, pad_y, title_right, pad_y + pill_h);
         let raw_title = state
             .komorebi
             .focused_window
@@ -463,7 +477,11 @@ impl TopPanel {
         } else {
             p.pill_bg
         };
-        renderer.fill_rounded_rect(layout.status_cluster_rect, theme.metrics.pill_radius, cluster_bg);
+        renderer.fill_rounded_rect(
+            layout.status_cluster_rect,
+            theme.metrics.pill_radius,
+            cluster_bg,
+        );
 
         if let Some(dr) = layout.dnd_rect {
             renderer.draw_badge(
@@ -480,7 +498,11 @@ impl TopPanel {
         renderer.draw_text(
             &layout.network_label,
             layout.network_rect,
-            if layout.network_active { p.success } else { p.text_muted },
+            if layout.network_active {
+                p.success
+            } else {
+                p.text_muted
+            },
             TextStyle::Small,
             TextAlign::Center,
         );
@@ -488,7 +510,11 @@ impl TopPanel {
         renderer.draw_text(
             "BT",
             layout.bluetooth_rect,
-            if layout.bluetooth_active { p.accent } else { p.text_muted },
+            if layout.bluetooth_active {
+                p.accent
+            } else {
+                p.text_muted
+            },
             TextStyle::Small,
             TextAlign::Center,
         );
@@ -577,7 +603,7 @@ pub fn poll_system_status() -> SystemStatus {
         };
         (pct, power.ACLineStatus == 1)
     } else {
-        (None, true)
+        (None, false)
     };
 
     SystemStatus {
@@ -585,7 +611,7 @@ pub fn poll_system_status() -> SystemStatus {
         date_text: format!("{} {} {:02}", weekday, month, st.wDay),
         battery_percent,
         on_ac_power,
-        network_connected: true,
+        network_connected: false,
     }
 }
 

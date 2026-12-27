@@ -24,12 +24,14 @@ pub struct CanopyUi {
 
 impl CanopyUi {
     pub fn new(config: &AppConfig) -> Self {
-        let mut theme = CanopyTheme::default();
-        theme.metrics = LayoutMetrics {
-            top_panel_height: config.top_panel_height,
-            dock_height: config.dock.height,
-            drawer_width: config.drawer_width,
-            ..LayoutMetrics::default()
+        let theme = CanopyTheme {
+            metrics: LayoutMetrics {
+                top_panel_height: config.top_panel_height,
+                dock_height: config.dock.height,
+                drawer_width: config.drawer_width,
+                ..LayoutMetrics::default()
+            },
+            ..CanopyTheme::default()
         };
 
         Self {

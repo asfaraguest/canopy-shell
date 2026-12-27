@@ -67,11 +67,7 @@ pub struct CalendarCell {
 }
 
 /// Builds a 42-cell (6 rows x 7 columns, Sunday-first) calendar grid for `(year, month)`.
-pub fn build_month_grid(
-    year: i32,
-    month: u8,
-    today: Option<(i32, u8, u8)>,
-) -> Vec<CalendarCell> {
+pub fn build_month_grid(year: i32, month: u8, today: Option<(i32, u8, u8)>) -> Vec<CalendarCell> {
     let first_wd = weekday_of_date(year, month, 1) as usize;
     let cur_days = days_in_month(year, month);
 
@@ -174,6 +170,7 @@ pub struct DrawerLayout {
     pub status_rect: RectF,
     pub status_text: String,
     pub notifications: Vec<DrawerNotificationLayout>,
+    pub overflow_notifications: usize,
     pub hit_regions: Vec<HitRegion<DrawerHitAction>>,
 }
 
@@ -247,6 +244,15 @@ impl DrawerPanel {
         self.dragging_brightness = false;
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.dragging_volume || self.dragging_brightness
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.dragging_volume = false;
+        self.dragging_brightness = false;
+    }
+
     pub fn on_mouse_down(
         &mut self,
         layout: &DrawerLayout,
@@ -307,13 +313,21 @@ impl DrawerPanel {
         // Header
         let header_rect = RectF::new(pad, y, w - pad - 32.0, y + 26.0);
         let close_rect = RectF::new(w - pad - 26.0, y, w - pad, y + 26.0);
-        hit_regions.push(HitRegion::new(close_rect, DrawerHitAction::Command(ShellCommand::SetDrawerOpen(false))));
+        hit_regions.push(HitRegion::new(
+            close_rect,
+            DrawerHitAction::Command(ShellCommand::SetDrawerOpen(false)),
+        ));
         y += 34.0;
 
         // Calendar Card
         let prev_month_rect = RectF::new(pad, y, pad + 26.0, y + 24.0);
         let next_month_rect = RectF::new(w - pad - 26.0, y, w - pad, y + 24.0);
-        let month_title_rect = RectF::new(prev_month_rect.right + 4.0, y, next_month_rect.left - 4.0, y + 24.0);
+        let month_title_rect = RectF::new(
+            prev_month_rect.right + 4.0,
+            y,
+            next_month_rect.left - 4.0,
+            y + 24.0,
+        );
         hit_regions.push(HitRegion::new(prev_month_rect, DrawerHitAction::PrevMonth));
         hit_regions.push(HitRegion::new(next_month_rect, DrawerHitAction::NextMonth));
         let month_title = format!("{} {}", month_name(self.display_month), self.display_year);
@@ -423,7 +437,10 @@ impl DrawerPanel {
         y += 22.0;
 
         let volume_slider_rect = RectF::new(pad, y, w - pad, y + 20.0);
-        hit_regions.push(HitRegion::new(volume_slider_rect, DrawerHitAction::VolumeSlider));
+        hit_regions.push(HitRegion::new(
+            volume_slider_rect,
+            DrawerHitAction::VolumeSlider,
+        ));
         y += 26.0;
 
         // Display Brightness Slider Section
@@ -440,9 +457,17 @@ impl DrawerPanel {
         let toggle_w = (inner_w - 8.0) * 0.5;
         let toggle_h = 30.0;
         let toggle_defs = [
-            ("Retile WM", false, DrawerHitAction::Command(ShellCommand::Retile)),
             (
-                if theme.mode == ThemeMode::Dark { "Dark Theme" } else { "Light Theme" },
+                "Retile WM",
+                false,
+                DrawerHitAction::Command(ShellCommand::Retile),
+            ),
+            (
+                if theme.mode == ThemeMode::Dark {
+                    "Dark Theme"
+                } else {
+                    "Light Theme"
+                },
                 theme.mode == ThemeMode::Light,
                 DrawerHitAction::ToggleTheme,
             ),
@@ -482,12 +507,19 @@ impl DrawerPanel {
 
         // Notification Cards
         let mut notifications = Vec::new();
-        for item in &state.notifications {
-            if y + 66.0 > h - pad {
+        let mut overflow_notifications = 0usize;
+        for (idx, item) in state.notifications.iter().enumerate() {
+            if y + 66.0 > h - pad - 18.0 {
+                overflow_notifications = state.notifications.len().saturating_sub(idx);
                 break;
             }
             let card_rect = RectF::new(pad, y, w - pad, y + 64.0);
-            let dismiss_rect = RectF::new(card_rect.right - 24.0, y + 6.0, card_rect.right - 6.0, y + 24.0);
+            let dismiss_rect = RectF::new(
+                card_rect.right - 24.0,
+                y + 6.0,
+                card_rect.right - 6.0,
+                y + 24.0,
+            );
             hit_regions.push(HitRegion::new(
                 dismiss_rect,
                 DrawerHitAction::DismissNotification(item.id),
@@ -512,16 +544,17 @@ impl DrawerPanel {
             volume_label_rect,
             volume_mute_rect,
             volume_slider_rect,
-            volume_value: state.master_volume,
+            volume_value: state.master_volume.clamp(0.0, 1.0),
             muted: state.muted,
             brightness_label_rect,
             brightness_slider_rect,
-            brightness_value: state.quick_settings.brightness,
+            brightness_value: state.quick_settings.brightness.min(100),
             quick_tiles,
             toggles,
             status_rect,
             status_text,
             notifications,
+            overflow_notifications,
             hit_regions,
         }
     }
@@ -542,16 +575,31 @@ impl DrawerPanel {
 
         renderer.fill_rect(layout.bounds, p.surface_dark);
         renderer.fill_rect(
-            RectF::new(layout.bounds.left, layout.bounds.top, layout.bounds.left + 1.0, layout.bounds.bottom),
+            RectF::new(
+                layout.bounds.left,
+                layout.bounds.top,
+                layout.bounds.left + 1.0,
+                layout.bounds.bottom,
+            ),
             p.border,
         );
 
         // Header
-        renderer.draw_text("Quick Panel", layout.header_rect, p.text_primary, TextStyle::Title, TextAlign::Left);
+        renderer.draw_text(
+            "Quick Panel",
+            layout.header_rect,
+            p.text_primary,
+            TextStyle::Title,
+            TextAlign::Left,
+        );
         renderer.draw_badge(
             layout.close_rect,
             theme.metrics.pill_radius,
-            if is_hovered(layout.close_rect) { p.pill_hover } else { p.pill_bg },
+            if is_hovered(layout.close_rect) {
+                p.pill_hover
+            } else {
+                p.pill_bg
+            },
             None,
             "X",
             p.text_secondary,
@@ -562,7 +610,11 @@ impl DrawerPanel {
         renderer.draw_badge(
             layout.prev_month_rect,
             theme.metrics.pill_radius,
-            if is_hovered(layout.prev_month_rect) { p.pill_hover } else { p.pill_bg },
+            if is_hovered(layout.prev_month_rect) {
+                p.pill_hover
+            } else {
+                p.pill_bg
+            },
             None,
             "<",
             p.text_primary,
@@ -578,7 +630,11 @@ impl DrawerPanel {
         renderer.draw_badge(
             layout.next_month_rect,
             theme.metrics.pill_radius,
-            if is_hovered(layout.next_month_rect) { p.pill_hover } else { p.pill_bg },
+            if is_hovered(layout.next_month_rect) {
+                p.pill_hover
+            } else {
+                p.pill_bg
+            },
             None,
             ">",
             p.text_primary,
@@ -591,7 +647,12 @@ impl DrawerPanel {
         let cell_w = (layout.bounds.width() - pad * 2.0) / 7.0;
         let wd_y = layout.month_title_rect.bottom + 6.0;
         for (i, wd) in WEEKDAYS.iter().enumerate() {
-            let r = RectF::new(pad + i as f32 * cell_w, wd_y, pad + (i + 1) as f32 * cell_w, wd_y + 18.0);
+            let r = RectF::new(
+                pad + i as f32 * cell_w,
+                wd_y,
+                pad + (i + 1) as f32 * cell_w,
+                wd_y + 18.0,
+            );
             renderer.draw_text(wd, r, p.text_muted, TextStyle::Small, TextAlign::Center);
         }
 
@@ -632,13 +693,23 @@ impl DrawerPanel {
         }
 
         // Volume section
-        let vol_pct = (layout.volume_value * 100.0).round() as u32;
-        let vol_title = format!("Master Volume · {}%", vol_pct);
-        renderer.draw_text(&vol_title, layout.volume_label_rect, p.text_primary, TextStyle::BodyBold, TextAlign::Left);
+        let vol_pct = (layout.volume_value.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let vol_title = format!("Master Volume · {}%", vol_pct.min(100));
+        renderer.draw_text(
+            &vol_title,
+            layout.volume_label_rect,
+            p.text_primary,
+            TextStyle::BodyBold,
+            TextAlign::Left,
+        );
         renderer.draw_badge(
             layout.volume_mute_rect,
             theme.metrics.pill_radius,
-            if layout.muted { p.danger.with_alpha(0.35) } else { p.pill_bg },
+            if layout.muted {
+                p.danger.with_alpha(0.35)
+            } else {
+                p.pill_bg
+            },
             Some(if layout.muted { p.danger } else { p.border }),
             if layout.muted { "Muted" } else { "Mute" },
             p.text_primary,
@@ -646,18 +717,29 @@ impl DrawerPanel {
         );
         renderer.draw_slider(
             layout.volume_slider_rect,
-            if layout.muted { 0.0 } else { layout.volume_value },
+            if layout.muted {
+                0.0
+            } else {
+                layout.volume_value.clamp(0.0, 1.0)
+            },
             p.card_bg,
             p.accent,
             p.text_primary,
         );
 
         // Brightness section
-        let bright_title = format!("Brightness · {}%", layout.brightness_value);
-        renderer.draw_text(&bright_title, layout.brightness_label_rect, p.text_primary, TextStyle::BodyBold, TextAlign::Left);
+        let bright_pct = layout.brightness_value.min(100);
+        let bright_title = format!("Brightness · {}%", bright_pct);
+        renderer.draw_text(
+            &bright_title,
+            layout.brightness_label_rect,
+            p.text_primary,
+            TextStyle::BodyBold,
+            TextAlign::Left,
+        );
         renderer.draw_slider(
             layout.brightness_slider_rect,
-            layout.brightness_value as f32 / 100.0,
+            bright_pct as f32 / 100.0,
             p.card_bg,
             p.accent,
             p.text_primary,
@@ -698,18 +780,61 @@ impl DrawerPanel {
         for n in &layout.notifications {
             renderer.fill_rounded_rect(n.card_rect, theme.metrics.pill_radius, p.card_bg);
             renderer.stroke_rounded_rect(n.card_rect, theme.metrics.pill_radius, p.border, 1.0);
-            let title_r = RectF::new(n.card_rect.left + 10.0, n.card_rect.top + 6.0, n.dismiss_rect.left - 4.0, n.card_rect.top + 24.0);
-            let body_r = RectF::new(n.card_rect.left + 10.0, n.card_rect.top + 24.0, n.card_rect.right - 10.0, n.card_rect.bottom - 6.0);
-            renderer.draw_text(&n.item.title, title_r, p.text_primary, TextStyle::BodyBold, TextAlign::Left);
-            renderer.draw_text(&n.item.body, body_r, p.text_secondary, TextStyle::Small, TextAlign::Left);
+            let title_r = RectF::new(
+                n.card_rect.left + 10.0,
+                n.card_rect.top + 6.0,
+                n.dismiss_rect.left - 4.0,
+                n.card_rect.top + 24.0,
+            );
+            let body_r = RectF::new(
+                n.card_rect.left + 10.0,
+                n.card_rect.top + 24.0,
+                n.card_rect.right - 10.0,
+                n.card_rect.bottom - 6.0,
+            );
+            renderer.draw_text(
+                &n.item.title,
+                title_r,
+                p.text_primary,
+                TextStyle::BodyBold,
+                TextAlign::Left,
+            );
+            renderer.draw_text(
+                &n.item.body,
+                body_r,
+                p.text_secondary,
+                TextStyle::Small,
+                TextAlign::Left,
+            );
             renderer.draw_badge(
                 n.dismiss_rect,
                 4.0,
-                if is_hovered(n.dismiss_rect) { p.pill_hover } else { p.pill_bg },
+                if is_hovered(n.dismiss_rect) {
+                    p.pill_hover
+                } else {
+                    p.pill_bg
+                },
                 None,
                 "x",
                 p.text_muted,
                 TextStyle::Small,
+            );
+        }
+
+        if layout.overflow_notifications > 0 {
+            let more_rect = RectF::new(
+                pad,
+                layout.bounds.bottom - 22.0,
+                layout.bounds.right - pad,
+                layout.bounds.bottom - 4.0,
+            );
+            let more_text = format!("+{} more notifications", layout.overflow_notifications);
+            renderer.draw_text(
+                &more_text,
+                more_rect,
+                p.text_muted,
+                TextStyle::Small,
+                TextAlign::Center,
             );
         }
     }
@@ -746,47 +871,117 @@ fn current_date_ymd() -> (i32, u8, u8) {
 /// Windows Core Audio (`IAudioEndpointVolume`) controller for Master Volume & Mute.
 #[cfg(windows)]
 pub struct WindowsAudioEndpoint {
-    endpoint: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
+    endpoint: Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume>,
+    com_initialized: bool,
 }
 
 #[cfg(windows)]
 impl WindowsAudioEndpoint {
     pub fn new() -> windows::core::Result<Self> {
+        use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let com_initialized = hr == S_OK || hr == S_FALSE;
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(windows::core::Error::from(hr));
+        }
+
+        let mut instance = Self {
+            endpoint: None,
+            com_initialized,
+        };
+        instance.refresh()?;
+        Ok(instance)
+    }
+
+    pub fn refresh(&mut self) -> windows::core::Result<()> {
         use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
         use windows::Win32::Media::Audio::{
             eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
         };
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-        };
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
             let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-            Ok(Self { endpoint })
+            self.endpoint = Some(endpoint);
         }
+        Ok(())
     }
 
-    pub fn get_volume_and_mute(&self) -> windows::core::Result<(f32, bool)> {
+    pub fn get_volume_and_mute(&mut self) -> windows::core::Result<(f32, bool)> {
+        if self.endpoint.is_none() {
+            self.refresh()?;
+        }
+        let res = self.read_inner();
+        if res.is_err() {
+            self.refresh()?;
+            return self.read_inner();
+        }
+        res
+    }
+
+    fn read_inner(&self) -> windows::core::Result<(f32, bool)> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(windows::core::Error::empty)?;
         unsafe {
-            let vol = self.endpoint.GetMasterVolumeLevelScalar()?;
-            let muted = self.endpoint.GetMute()?.as_bool();
+            let vol = ep.GetMasterVolumeLevelScalar()?;
+            let muted = ep.GetMute()?.as_bool();
             Ok((vol.clamp(0.0, 1.0), muted))
         }
     }
 
-    pub fn set_volume(&self, level: f32) -> windows::core::Result<()> {
-        unsafe {
-            self.endpoint
-                .SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null())
+    pub fn set_volume(&mut self, level: f32) -> windows::core::Result<()> {
+        let clamped = level.clamp(0.0, 1.0);
+        if self.endpoint.is_none() {
+            self.refresh()?;
         }
+        let first = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|ep| unsafe { ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) });
+        if first.is_err() {
+            self.refresh()?;
+            if let Some(ep) = self.endpoint.as_ref() {
+                return unsafe { ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) };
+            }
+        }
+        first
     }
 
-    pub fn set_mute(&self, mute: bool) -> windows::core::Result<()> {
-        unsafe { self.endpoint.SetMute(mute, std::ptr::null()) }
+    pub fn set_mute(&mut self, mute: bool) -> windows::core::Result<()> {
+        if self.endpoint.is_none() {
+            self.refresh()?;
+        }
+        let first = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|ep| unsafe { ep.SetMute(mute, std::ptr::null()) });
+        if first.is_err() {
+            self.refresh()?;
+            if let Some(ep) = self.endpoint.as_ref() {
+                return unsafe { ep.SetMute(mute, std::ptr::null()) };
+            }
+        }
+        first
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsAudioEndpoint {
+    fn drop(&mut self) {
+        if self.com_initialized {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
     }
 }
 

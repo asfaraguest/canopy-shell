@@ -211,8 +211,9 @@ pub fn dock_rect(
     visible: bool,
 ) -> RectI {
     let count = item_count.max(1) as i32;
-    let content_width =
-        metrics.dock_padding_x * 2 + count * metrics.dock_icon_size + (count - 1) * metrics.dock_icon_spacing;
+    let content_width = metrics.dock_padding_x * 2
+        + count * metrics.dock_icon_size
+        + (count - 1) * metrics.dock_icon_spacing;
     let max_width = (screen.width() - 32).max(metrics.dock_icon_size + metrics.dock_padding_x * 2);
     let width = content_width.min(max_width);
     let left = screen.left + (screen.width() - width) / 2;
@@ -223,7 +224,12 @@ pub fn dock_rect(
         let top = (bottom - metrics.dock_height).max(screen.top + metrics.top_panel_height);
         RectI::new(left, top, right, bottom)
     } else {
-        RectI::new(left, screen.bottom, right, screen.bottom + metrics.dock_height)
+        RectI::new(
+            left,
+            screen.bottom,
+            right,
+            screen.bottom + metrics.dock_height,
+        )
     }
 }
 
@@ -250,7 +256,9 @@ pub fn app_menu_rect(screen: RectI, metrics: &LayoutMetrics) -> RectI {
     let margin = 8;
     let top = (screen.top + metrics.top_panel_height + margin).min(screen.bottom);
     let left = screen.left + margin;
-    let width = metrics.app_menu_width.min((screen.width() - margin * 2).max(200));
+    let width = metrics
+        .app_menu_width
+        .min((screen.width() - margin * 2).max(200));
     let height = metrics
         .app_menu_height
         .min((screen.bottom - top - margin).max(200));
@@ -276,8 +284,8 @@ pub fn apply_window_backdrop(
     rounded: bool,
 ) -> windows::core::Result<()> {
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+        DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
 
@@ -337,7 +345,10 @@ mod tests {
         assert!(theme.is_dark());
         theme.toggle_mode();
         assert!(!theme.is_dark());
-        assert_eq!(theme.palette.text_primary, CanopyPalette::light().text_primary);
+        assert_eq!(
+            theme.palette.text_primary,
+            CanopyPalette::light().text_primary
+        );
         theme.toggle_mode();
         assert!(theme.is_dark());
     }

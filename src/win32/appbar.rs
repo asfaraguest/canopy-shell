@@ -1,5 +1,8 @@
 use crate::state::RectI;
 
+/// Callback message ID sent by Windows Shell to the registered AppBar window (`WM_APP + 1`).
+pub const APPBAR_CALLBACK_MSG: u32 = 0x8000 + 1;
+
 /// Manages an `SHAppBarMessage` registration for the top panel so Windows and komorebi
 /// reserve the top bar work area.
 pub struct TopAppBar {
@@ -11,17 +14,18 @@ pub struct TopAppBar {
 
 impl TopAppBar {
     #[cfg(windows)]
-    pub fn register(hwnd: windows::Win32::Foundation::HWND, monitor_rect: RectI, height: i32) -> Self {
+    pub fn register(
+        hwnd: windows::Win32::Foundation::HWND,
+        monitor_rect: RectI,
+        height: i32,
+    ) -> Self {
         use windows::Win32::Foundation::{LPARAM, RECT};
-        use windows::Win32::UI::Shell::{
-            SHAppBarMessage, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+        use windows::Win32::UI::Shell::{SHAppBarMessage, ABE_TOP, ABM_NEW, APPBARDATA};
 
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: hwnd,
-            uCallbackMessage: WM_APP + 1,
+            uCallbackMessage: APPBAR_CALLBACK_MSG,
             uEdge: ABE_TOP,
             rc: RECT {
                 left: monitor_rect.left,
@@ -33,20 +37,60 @@ impl TopAppBar {
         };
 
         let registered = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } != 0;
-        if registered {
-            unsafe {
-                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                abd.rc.bottom = abd.rc.top + height;
-                SHAppBarMessage(ABM_SETPOS, &mut abd);
-            }
-        }
-
-        let rect = RectI::new(abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
-        Self {
+        let mut bar = Self {
             hwnd,
             registered,
-            rect,
+            rect: RectI::new(
+                monitor_rect.left,
+                monitor_rect.top,
+                monitor_rect.right,
+                monitor_rect.top + height,
+            ),
+        };
+        if registered {
+            bar.rect = bar.update_pos(monitor_rect, height);
         }
+        bar
+    }
+
+    #[cfg(windows)]
+    pub fn update_pos(&mut self, monitor_rect: RectI, height: i32) -> RectI {
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::UI::Shell::{
+            SHAppBarMessage, ABE_TOP, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA,
+        };
+
+        if !self.registered {
+            self.rect = RectI::new(
+                monitor_rect.left,
+                monitor_rect.top,
+                monitor_rect.right,
+                monitor_rect.top + height,
+            );
+            return self.rect;
+        }
+
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: APPBAR_CALLBACK_MSG,
+            uEdge: ABE_TOP,
+            rc: RECT {
+                left: monitor_rect.left,
+                top: monitor_rect.top,
+                right: monitor_rect.right,
+                bottom: monitor_rect.top + height,
+            },
+            lParam: LPARAM(0),
+        };
+
+        unsafe {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.bottom = abd.rc.top + height;
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+        self.rect = RectI::new(abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
+        self.rect
     }
 
     #[cfg(not(windows))]

@@ -1,10 +1,12 @@
-use crate::state::{DockConfig, KomorebiSnapshot, PinnedApp, RectI, ShellCommand, ShellRuntimeState};
+use crate::state::{
+    DockConfig, KomorebiSnapshot, PinnedApp, RectI, ShellCommand, ShellRuntimeState,
+};
+#[cfg(windows)]
+use crate::ui::renderer::TextStyle;
 use crate::ui::renderer::{hit_test, HitRegion, RectF};
 #[cfg(windows)]
-use crate::ui::renderer::{TextAlign, TextStyle};
-use crate::ui::theme::{dock_rect, dock_reveal_trigger_rect, LayoutMetrics};
-#[cfg(windows)]
 use crate::ui::theme::CanopyTheme;
+use crate::ui::theme::{dock_rect, dock_reveal_trigger_rect, LayoutMetrics};
 
 /// Dock hiding behavior derived from `DockConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +103,7 @@ impl DockVisibilityMachine {
                     self.hover_ticks = self.hover_ticks.saturating_add(1);
                     self.leave_grace_ticks = 0;
                 } else if self.state == DockVisibility::Visible {
-                    self.leave_grace_ticks += 1;
+                    self.leave_grace_ticks = self.leave_grace_ticks.saturating_add(1);
                     if self.leave_grace_ticks >= self.leave_grace_limit {
                         self.state = DockVisibility::Hidden;
                         self.hover_ticks = 0;
@@ -114,7 +116,7 @@ impl DockVisibilityMachine {
                     self.state = DockVisibility::Visible;
                     self.leave_grace_ticks = 0;
                 } else if self.state == DockVisibility::Visible {
-                    self.leave_grace_ticks += 1;
+                    self.leave_grace_ticks = self.leave_grace_ticks.saturating_add(1);
                     if self.leave_grace_ticks >= self.leave_grace_limit {
                         self.state = DockVisibility::Hidden;
                         self.leave_grace_ticks = 0;
@@ -260,12 +262,10 @@ impl BottomDock {
             let target_exe = exe_basename(&app.exec).to_ascii_lowercase();
 
             let mut running_count = 0usize;
-            if let Some(mon) = state.komorebi.active_monitor() {
-                for ws in &mon.workspaces {
-                    for win in &ws.windows {
-                        if exe_basename(&win.exe).eq_ignore_ascii_case(&target_exe) {
-                            running_count += 1;
-                        }
+            if let Some(ws) = state.komorebi.active_workspace() {
+                for win in &ws.windows {
+                    if exe_basename(&win.exe).eq_ignore_ascii_case(&target_exe) {
+                        running_count += 1;
                     }
                 }
             }
@@ -367,25 +367,36 @@ impl BottomDock {
                 let dot_y = (item.rect.bottom + 4.0).min(layout.bounds.bottom - 3.0);
                 let total_w = (dots as f32 - 1.0) * 6.0;
                 let start_x = item.rect.center_x() - total_w * 0.5;
-                let dot_color = if item.active { p.accent } else { p.text_secondary };
+                let dot_color = if item.active {
+                    p.accent
+                } else {
+                    p.text_secondary
+                };
                 for i in 0..dots {
                     renderer.fill_circle(start_x + i as f32 * 6.0, dot_y, 2.2, dot_color);
                 }
             }
 
             if hovered {
-                let tip_rect = RectF::new(
-                    item.rect.left - 8.0,
-                    layout.bounds.top + 1.0,
-                    item.rect.right + 8.0,
-                    item.rect.top,
+                let tip_w = (item.app.name.chars().count() as f32 * 6.5 + 14.0).max(52.0);
+                let tip_left = (item.rect.center_x() - tip_w * 0.5).clamp(
+                    layout.bounds.left + 4.0,
+                    (layout.bounds.right - tip_w - 4.0).max(layout.bounds.left + 4.0),
                 );
-                renderer.draw_text(
-                    &item.app.name,
+                let tip_rect = RectF::new(
+                    tip_left,
+                    layout.bounds.top + 2.0,
+                    (tip_left + tip_w).min(layout.bounds.right - 4.0),
+                    (layout.bounds.top + 20.0).min(layout.bounds.bottom - 2.0),
+                );
+                renderer.draw_badge(
                     tip_rect,
-                    p.text_muted,
+                    4.0,
+                    p.surface_dark.with_alpha(0.95),
+                    Some(p.border),
+                    &item.app.name,
+                    p.text_primary,
                     TextStyle::Small,
-                    TextAlign::Center,
                 );
             }
         }

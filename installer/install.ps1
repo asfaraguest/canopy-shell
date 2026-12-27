@@ -2,7 +2,7 @@
 .SYNOPSIS
     Installs Canopy Shell in Hybrid Overlay Mode or True Shell Replacement Mode.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [ValidateSet("Hybrid", "TrueShell", "")]
     [string]$Mode = "",
@@ -17,6 +17,7 @@ $ConfigPath = Join-Path $ConfigDir "config.toml"
 $StartupShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\CanopyShell.lnk"
 $WinlogonKey = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
 $BackupFile = Join-Path $ConfigDir "winlogon_shell_backup.txt"
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
     $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -27,15 +28,19 @@ if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
         (Join-Path $ScriptDir "..\target\x86_64-pc-windows-msvc\release\canopy-shell.exe")
     )
     foreach ($c in $Candidates) {
-        if (Test-Path $c) {
+        if (Test-Path -Path $c -PathType Leaf) {
             $BinaryPath = (Resolve-Path $c).Path
             break
         }
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($BinaryPath) -or -not (Test-Path $BinaryPath)) {
+if ([string]::IsNullOrWhiteSpace($BinaryPath) -or -not (Test-Path -Path $BinaryPath -PathType Leaf)) {
     Write-Error "Could not locate canopy-shell.exe. Build with 'cargo build --release' or pass -BinaryPath."
+}
+
+if ([System.IO.Path]::GetExtension($BinaryPath).ToLowerInvariant() -ne ".exe") {
+    Write-Error "BinaryPath must point to a .exe file: $BinaryPath"
 }
 
 if ([string]::IsNullOrWhiteSpace($Mode)) {
@@ -63,16 +68,24 @@ if ([string]::IsNullOrWhiteSpace($Mode)) {
     }
 }
 
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+if ($PSCmdlet.ShouldProcess($InstallDir, "Install Canopy Shell ($Mode)")) {
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 
-$TargetExe = Join-Path $InstallDir "canopy-shell.exe"
-Copy-Item -Path $BinaryPath -Destination $TargetExe -Force
-Write-Host "Copied binary to $TargetExe"
+    $running = Get-Process -Name "canopy-shell" -ErrorAction SilentlyContinue
+    if ($running) {
+        Write-Host "Stopping running canopy-shell process..."
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
 
-$ShellModeToml = if ($Mode -eq "TrueShell") { "TrueShell" } else { "HybridOverlay" }
-if (-not (Test-Path $ConfigPath)) {
-    $DefaultToml = @"
+    $TargetExe = Join-Path $InstallDir "canopy-shell.exe"
+    Copy-Item -Path $BinaryPath -Destination $TargetExe -Force
+    Write-Host "Copied binary to $TargetExe"
+
+    $ShellModeToml = if ($Mode -eq "TrueShell") { "TrueShell" } else { "HybridOverlay" }
+    if (-not (Test-Path -Path $ConfigPath -PathType Leaf)) {
+        $DefaultToml = @"
 mode = "$ShellModeToml"
 top_panel_height = 32
 drawer_width = 340
@@ -84,51 +97,86 @@ auto_hide = false
 intellihide = true
 height = 52
 "@
-    Set-Content -Path $ConfigPath -Value $DefaultToml -Encoding UTF8
-    Write-Host "Created config at $ConfigPath"
-} else {
-    $content = Get-Content -Path $ConfigPath -Raw
-    if ($content -match '(?m)^mode\s*=') {
-        $content = $content -replace '(?m)^mode\s*=.*$', "mode = `"$ShellModeToml`""
+        [System.IO.File]::WriteAllText($ConfigPath, $DefaultToml, $Utf8NoBom)
+        Write-Host "Created config at $ConfigPath"
     } else {
-        $content = "mode = `"$ShellModeToml`"`r`n" + $content
-    }
-    Set-Content -Path $ConfigPath -Value $content -Encoding UTF8
-    Write-Host "Updated mode in $ConfigPath to $ShellModeToml"
-}
-
-if ($Mode -eq "Hybrid") {
-    if (Test-Path $WinlogonKey) {
-        $existingShell = (Get-ItemProperty -Path $WinlogonKey -Name "Shell" -ErrorAction SilentlyContinue).Shell
-        if ($existingShell -and $existingShell -like "*canopy-shell.exe*") {
-            Remove-ItemProperty -Path $WinlogonKey -Name "Shell" -ErrorAction SilentlyContinue
+        $lines = [System.IO.File]::ReadAllLines($ConfigPath)
+        $updated = $false
+        $inRoot = $true
+        $outLines = New-Object System.Collections.Generic.List[string]
+        foreach ($line in $lines) {
+            $trimmed = $line.Trim()
+            if ($inRoot -and $trimmed.StartsWith("[")) {
+                if (-not $updated) {
+                    $outLines.Add("mode = `"$ShellModeToml`"")
+                    $updated = $true
+                }
+                $inRoot = $false
+            }
+            if ($inRoot -and ($line -match '^\s*mode\s*=')) {
+                if (-not $updated) {
+                    $outLines.Add("mode = `"$ShellModeToml`"")
+                    $updated = $true
+                }
+                continue
+            }
+            $outLines.Add($line)
         }
+        if (-not $updated) {
+            $outLines.Insert(0, "mode = `"$ShellModeToml`"")
+        }
+        [System.IO.File]::WriteAllText($ConfigPath, ($outLines -join "`r`n") + "`r`n", $Utf8NoBom)
+        Write-Host "Updated top-level mode in $ConfigPath to $ShellModeToml"
     }
 
-    $WshShell = New-Object -ComObject WScript.Shell
-    $Shortcut = $WshShell.CreateShortcut($StartupShortcut)
-    $Shortcut.TargetPath = $TargetExe
-    $Shortcut.Arguments = "--mode hybrid"
-    $Shortcut.WorkingDirectory = $InstallDir
-    $Shortcut.Description = "Canopy Shell (Hybrid Overlay)"
-    $Shortcut.Save()
-    Write-Host "Created Startup shortcut: $StartupShortcut" -ForegroundColor Green
-    Write-Host "Installation complete! Launch '$TargetExe --mode hybrid' or sign out and back in."
-} else {
-    if (Test-Path $StartupShortcut) {
-        Remove-Item -Path $StartupShortcut -Force
-    }
+    if ($Mode -eq "Hybrid") {
+        if (Test-Path $WinlogonKey) {
+            $existingShell = (Get-ItemProperty -Path $WinlogonKey -Name "Shell" -ErrorAction SilentlyContinue).Shell
+            if ($existingShell -and $existingShell -like "*canopy-shell.exe*") {
+                $rawBackup = Get-Content -Path $BackupFile -Raw -ErrorAction SilentlyContinue
+                $prev = if ($null -ne $rawBackup) { $rawBackup.Trim() } else { "" }
+                if (-not [string]::IsNullOrWhiteSpace($prev) -and ($prev -notlike "*canopy-shell.exe*")) {
+                    Set-ItemProperty -Path $WinlogonKey -Name "Shell" -Value $prev
+                    Write-Host "Restored previous HKCU Winlogon\Shell: $prev"
+                } else {
+                    Remove-ItemProperty -Path $WinlogonKey -Name "Shell" -ErrorAction SilentlyContinue
+                }
+                if (Test-Path $BackupFile) { Remove-Item -Path $BackupFile -Force -ErrorAction SilentlyContinue }
+            }
+        }
 
-    if (-not (Test-Path $WinlogonKey)) {
-        New-Item -Path $WinlogonKey -Force | Out-Null
-    }
-    $prev = (Get-ItemProperty -Path $WinlogonKey -Name "Shell" -ErrorAction SilentlyContinue).Shell
-    if ($null -ne $prev -and -not ($prev -like "*canopy-shell.exe*")) {
-        Set-Content -Path $BackupFile -Value $prev -Encoding UTF8
-    }
+        $WshShell = $null
+        $Shortcut = $null
+        try {
+            $WshShell = New-Object -ComObject WScript.Shell
+            $Shortcut = $WshShell.CreateShortcut($StartupShortcut)
+            $Shortcut.TargetPath = $TargetExe
+            $Shortcut.Arguments = "--mode hybrid"
+            $Shortcut.WorkingDirectory = $InstallDir
+            $Shortcut.Description = "Canopy Shell (Hybrid Overlay)"
+            $Shortcut.Save()
+        } finally {
+            if ($null -ne $Shortcut) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($Shortcut) }
+            if ($null -ne $WshShell) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($WshShell) }
+        }
+        Write-Host "Created Startup shortcut: $StartupShortcut" -ForegroundColor Green
+        Write-Host "Installation complete! Launch '$TargetExe --mode hybrid' or sign out and back in."
+    } else {
+        if (Test-Path $StartupShortcut) {
+            Remove-Item -Path $StartupShortcut -Force
+        }
 
-    Set-ItemProperty -Path $WinlogonKey -Name "Shell" -Value "`"$TargetExe`" --mode true-shell"
-    Write-Host "Configured HKCU Winlogon\Shell -> $TargetExe --mode true-shell" -ForegroundColor Yellow
-    Write-Host "Installation complete! Sign out and sign back in to start Canopy Shell."
-    Write-Host "To revert to Windows Explorer at any time, run uninstall.ps1."
+        if (-not (Test-Path $WinlogonKey)) {
+            New-Item -Path $WinlogonKey -Force | Out-Null
+        }
+        $prev = (Get-ItemProperty -Path $WinlogonKey -Name "Shell" -ErrorAction SilentlyContinue).Shell
+        if ($null -ne $prev -and -not ($prev -like "*canopy-shell.exe*")) {
+            [System.IO.File]::WriteAllText($BackupFile, $prev, $Utf8NoBom)
+        }
+
+        Set-ItemProperty -Path $WinlogonKey -Name "Shell" -Value "`"$TargetExe`" --mode true-shell"
+        Write-Host "Configured HKCU Winlogon\Shell -> $TargetExe --mode true-shell" -ForegroundColor Yellow
+        Write-Host "Installation complete! Sign out and sign back in to start Canopy Shell."
+        Write-Host "To revert to Windows Explorer at any time, run uninstall.ps1."
+    }
 }

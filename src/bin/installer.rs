@@ -45,7 +45,11 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let parsed = match val.to_ascii_lowercase().as_str() {
                     "hybrid" | "hybrid-overlay" | "overlay" | "1" => ShellMode::HybridOverlay,
                     "trueshell" | "true-shell" | "shell" | "2" => ShellMode::TrueShell,
-                    _ => return Err(format!("Unknown mode '{val}'. Use 'hybrid' or 'trueshell'.")),
+                    _ => {
+                        return Err(format!(
+                            "Unknown mode '{val}'. Use 'hybrid' or 'trueshell'."
+                        ))
+                    }
                 };
                 mode = Some(parsed);
                 if matches!(action, Action::Install(_)) {
@@ -60,7 +64,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 binary_override = Some(PathBuf::from(val));
             }
             other => {
-                return Err(format!("Unknown argument '{other}'. Run with --help for usage."));
+                return Err(format!(
+                    "Unknown argument '{other}'. Run with --help for usage."
+                ));
             }
         }
         i += 1;
@@ -122,6 +128,12 @@ fn startup_shortcut_path() -> PathBuf {
     PathBuf::from("CanopyShell.lnk")
 }
 
+/// Escapes a string for use inside a PowerShell single-quoted literal (`'...'`).
+#[cfg(any(windows, test))]
+fn escape_ps_single_quoted(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
 fn find_shell_binary(override_path: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = override_path {
         if p.is_file() {
@@ -136,35 +148,18 @@ fn find_shell_binary(override_path: Option<&Path>) -> Result<PathBuf, String> {
         "canopy-shell"
     };
 
-    let mut candidates = Vec::new();
     if let Ok(curr) = env::current_exe() {
         if let Some(dir) = curr.parent() {
-            candidates.push(dir.join(exe_name));
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
-    candidates.push(PathBuf::from(exe_name));
-    candidates.push(PathBuf::from("target").join("release").join(exe_name));
-    candidates.push(
-        PathBuf::from("target")
-            .join("x86_64-pc-windows-gnu")
-            .join("release")
-            .join(exe_name),
-    );
-    candidates.push(
-        PathBuf::from("target")
-            .join("x86_64-pc-windows-msvc")
-            .join("release")
-            .join(exe_name),
-    );
 
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            format!(
-                "Could not locate {exe_name} next to the installer or in target/release. Pass --binary <path>."
-            )
-        })
+    Err(format!(
+        "Could not locate {exe_name} next to the installer executable. Pass --binary <path>."
+    ))
 }
 
 fn prompt_interactive() -> Result<Action, String> {
@@ -268,22 +263,23 @@ mod win_ops {
     use std::process::Command;
 
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
-        REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        REG_SZ,
     };
 
     use canopy_shell::state::ShellMode;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const WINLOGON_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
-    const EXPLORER_ADV_SUBKEY: PCWSTR =
-        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
 
     fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn read_winlogon_shell() -> Option<String> {
@@ -294,8 +290,13 @@ mod win_ops {
             {
                 return None;
             }
-            let mut buf = vec![0u16; 512];
-            let mut bytes = (buf.len() * 2) as u32;
+            let mut bytes: u32 = 0;
+            let probe = RegQueryValueExW(hkey, w!("Shell"), None, None, None, Some(&mut bytes));
+            if (probe != ERROR_SUCCESS && probe != ERROR_MORE_DATA) || bytes == 0 {
+                let _ = RegCloseKey(hkey);
+                return None;
+            }
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
             let status = RegQueryValueExW(
                 hkey,
                 w!("Shell"),
@@ -308,8 +309,13 @@ mod win_ops {
             if status != ERROR_SUCCESS {
                 return None;
             }
-            let len = (bytes as usize / 2).saturating_sub(1);
-            Some(String::from_utf16_lossy(&buf[..len]))
+            let u16_len = (bytes as usize) / 2;
+            let trimmed = buf[..u16_len.min(buf.len())]
+                .iter()
+                .take_while(|&&c| c != 0)
+                .copied()
+                .collect::<Vec<u16>>();
+            Some(String::from_utf16_lossy(&trimmed))
         }
     }
 
@@ -353,15 +359,19 @@ mod win_ops {
         }
     }
 
-    fn create_startup_shortcut(shortcut: &Path, target_exe: &Path, work_dir: &Path) -> Result<(), String> {
+    fn create_startup_shortcut(
+        shortcut: &Path,
+        target_exe: &Path,
+        work_dir: &Path,
+    ) -> Result<(), String> {
         if let Some(parent) = shortcut.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        let sc_esc = super::escape_ps_single_quoted(&shortcut.display().to_string());
+        let exe_esc = super::escape_ps_single_quoted(&target_exe.display().to_string());
+        let dir_esc = super::escape_ps_single_quoted(&work_dir.display().to_string());
         let ps = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Arguments='--mode hybrid';$s.WorkingDirectory='{}';$s.Description='Canopy Shell (Hybrid Overlay)';$s.Save()",
-            shortcut.display(),
-            target_exe.display(),
-            work_dir.display()
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{sc_esc}');$s.TargetPath='{exe_esc}';$s.Arguments='--mode hybrid';$s.WorkingDirectory='{dir_esc}';$s.Description='Canopy Shell (Hybrid Overlay)';$s.Save()"
         );
         let status = Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps])
@@ -371,6 +381,22 @@ mod win_ops {
         if !status.success() {
             return Err("PowerShell shortcut creation exited with non-zero status".to_string());
         }
+        Ok(())
+    }
+
+    fn restore_or_clear_winlogon_shell(backup_file: &Path) -> Result<(), String> {
+        if let Ok(prev) = fs::read_to_string(backup_file) {
+            let trimmed = prev.trim();
+            if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().contains("canopy-shell.exe") {
+                write_winlogon_shell(trimmed)?;
+                let _ = fs::remove_file(backup_file);
+                println!("Restored previous Winlogon\\Shell: {trimmed}");
+                return Ok(());
+            }
+        }
+        delete_winlogon_shell();
+        let _ = fs::remove_file(backup_file);
+        println!("Removed Winlogon\\Shell override (reverted to explorer.exe).");
         Ok(())
     }
 
@@ -386,8 +412,8 @@ mod win_ops {
         match mode {
             ShellMode::HybridOverlay => {
                 if let Some(existing) = read_winlogon_shell() {
-                    if existing.contains("canopy-shell.exe") {
-                        delete_winlogon_shell();
+                    if existing.to_ascii_lowercase().contains("canopy-shell.exe") {
+                        restore_or_clear_winlogon_shell(&backup_file)?;
                     }
                 }
                 create_startup_shortcut(&shortcut, target_exe, inst_dir)?;
@@ -398,7 +424,7 @@ mod win_ops {
                     let _ = fs::remove_file(&shortcut);
                 }
                 if let Some(existing) = read_winlogon_shell() {
-                    if !existing.contains("canopy-shell.exe") {
+                    if !existing.to_ascii_lowercase().contains("canopy-shell.exe") {
                         let _ = fs::write(&backup_file, existing);
                     }
                 }
@@ -425,46 +451,19 @@ mod win_ops {
 
         let backup_file = cfg_dir.join("winlogon_shell_backup.txt");
         if let Some(current) = read_winlogon_shell() {
-            if current.contains("canopy-shell.exe") {
-                if let Ok(prev) = fs::read_to_string(&backup_file) {
-                    let trimmed = prev.trim();
-                    if !trimmed.is_empty() {
-                        write_winlogon_shell(trimmed)?;
-                        println!("Restored previous Winlogon\\Shell: {trimmed}");
-                    } else {
-                        delete_winlogon_shell();
-                    }
-                } else {
-                    delete_winlogon_shell();
-                    println!("Removed Winlogon\\Shell override (reverted to explorer.exe).");
-                }
+            if current.to_ascii_lowercase().contains("canopy-shell.exe") {
+                restore_or_clear_winlogon_shell(&backup_file)?;
             }
         }
 
-        // Ensure desktop icons are visible again
-        unsafe {
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, EXPLORER_ADV_SUBKEY, 0, KEY_WRITE, &mut hkey)
-                == ERROR_SUCCESS
-            {
-                let zero: u32 = 0;
-                let _ = RegSetValueExW(
-                    hkey,
-                    w!("HideIcons"),
-                    0,
-                    REG_DWORD,
-                    Some(&zero.to_le_bytes()),
-                );
-                let _ = RegCloseKey(hkey);
-            }
-        }
-
-        if inst_dir.exists() {
-            let _ = fs::remove_dir_all(inst_dir);
+        if inst_dir.exists() && fs::remove_dir_all(inst_dir).is_ok() {
             println!("Removed {}", inst_dir.display());
         }
 
-        let _ = Command::new("explorer.exe").spawn();
+        let explorer = std::env::var("WINDIR")
+            .map(|w| std::path::PathBuf::from(w).join("explorer.exe"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("explorer.exe"));
+        let _ = Command::new(explorer).spawn();
         Ok(())
     }
 }
@@ -537,5 +536,13 @@ mod tests {
 
         let opts3 = parse_args(&["installer.exe".into(), "--uninstall".into()]).unwrap();
         assert_eq!(opts3.action, Action::Uninstall);
+    }
+
+    #[test]
+    fn escapes_powershell_single_quotes() {
+        assert_eq!(
+            escape_ps_single_quoted("C:\\Users\\O'Connor\\canopy-shell.exe"),
+            "C:\\Users\\O''Connor\\canopy-shell.exe"
+        );
     }
 }

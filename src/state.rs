@@ -230,6 +230,7 @@ pub struct NotificationItem {
 /// Windows 11 Quick Settings / Taskbar Quick Panel state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickSettingsState {
+    pub network_connected: bool,
     pub wifi_enabled: bool,
     pub wifi_label: String,
     pub bluetooth_enabled: bool,
@@ -246,6 +247,7 @@ pub struct QuickSettingsState {
 impl Default for QuickSettingsState {
     fn default() -> Self {
         Self {
+            network_connected: false,
             wifi_enabled: true,
             wifi_label: "Wi-Fi".to_string(),
             bluetooth_enabled: true,

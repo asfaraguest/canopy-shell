@@ -19,8 +19,62 @@ pub fn primary_monitor_rect() -> RectI {
     }
 }
 
+/// Validates that a string contains no embedded NUL (`\0`) bytes.
+pub fn validate_no_nul(s: &str, field: &str) -> Result<(), String> {
+    if s.contains('\0') {
+        return Err(format!("{field} contains an embedded NUL byte"));
+    }
+    Ok(())
+}
+
+/// Quotes a single argument for Windows `CommandLineToArgvW` / `ShellExecuteW` semantics.
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Formats an argument slice into a safely quoted Windows parameter string.
+pub fn format_windows_args(args: &[String]) -> Result<String, String> {
+    let mut quoted = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        validate_no_nul(arg, &format!("args[{idx}]"))?;
+        quoted.push(quote_windows_arg(arg));
+    }
+    Ok(quoted.join(" "))
+}
+
 /// Launches an executable or shell URI (`ms-settings:`, `explorer.exe`, etc.).
 pub fn launch_shell_target(exec: &str, args: &[String]) -> Result<(), String> {
+    validate_no_nul(exec, "exec")?;
+    let params_joined = format_windows_args(args)?;
+
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -37,7 +91,6 @@ pub fn launch_shell_target(exec: &str, args: &[String]) -> Result<(), String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let params_joined = args.join(" ");
         let params: Vec<u16> = OsStr::new(&params_joined)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -60,13 +113,35 @@ pub fn launch_shell_target(exec: &str, args: &[String]) -> Result<(), String> {
             )
         };
         if (res.0 as isize) <= 32 {
-            return Err(format!("ShellExecuteW failed for '{}' (code {:?})", exec, res.0));
+            return Err(format!(
+                "ShellExecuteW failed for '{}' (code {:?})",
+                exec, res.0
+            ));
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (exec, args);
+        let _ = params_joined;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_embedded_nul() {
+        assert!(launch_shell_target("notepad\0.exe", &[]).is_err());
+        assert!(launch_shell_target("notepad.exe", &["bad\0arg".to_string()]).is_err());
+    }
+
+    #[test]
+    fn quotes_spaces_and_quotes_in_args() {
+        assert_eq!(quote_windows_arg("simple"), "simple");
+        assert_eq!(quote_windows_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_windows_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_windows_arg("C:\\My Dir\\"), "\"C:\\My Dir\\\\\"");
     }
 }

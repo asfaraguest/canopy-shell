@@ -40,14 +40,18 @@ pub fn default_start_menu_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+const MAX_SCAN_DEPTH: usize = 6;
+
 /// Recursively scans `dirs` for `.lnk` (and `.exe` / `.url`) shortcuts.
 pub fn scan_shortcuts_in_dirs(dirs: &[&Path]) -> Vec<AppEntry> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
 
     for dir in dirs {
-        if dir.exists() {
-            walk_dir(dir, dir, &mut entries, &mut seen);
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                walk_dir(dir, dir, 0, &mut entries, &mut seen);
+            }
         }
     }
 
@@ -59,15 +63,31 @@ pub fn scan_shortcuts_in_dirs(dirs: &[&Path]) -> Vec<AppEntry> {
     entries
 }
 
-fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<AppEntry>,
+    seen: &mut HashSet<(String, String)>,
+) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
     };
 
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            walk_dir(root, &path, out, seen);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_dir(root, &path, depth + 1, out, seen);
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -86,7 +106,12 @@ fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<AppEntry>, seen: &mut HashSet
         if name.is_empty() {
             continue;
         }
-        let key = name.to_ascii_lowercase();
+        let canonical = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let key = (name.to_ascii_lowercase(), canonical);
         if !seen.insert(key) {
             continue;
         }
@@ -153,6 +178,8 @@ pub struct AppMenu {
     pub entries: Vec<AppEntry>,
     pub query: String,
     pub selected_index: usize,
+    pub scroll_offset: usize,
+    visible_rows: std::cell::Cell<usize>,
     pub hovered_point: Option<(f32, f32)>,
 }
 
@@ -197,6 +224,8 @@ impl AppMenu {
             entries,
             query: String::new(),
             selected_index: 0,
+            scroll_offset: 0,
+            visible_rows: std::cell::Cell::new(12),
             hovered_point: None,
         }
     }
@@ -208,40 +237,54 @@ impl AppMenu {
         if !scanned.is_empty() {
             self.entries = scanned;
             self.selected_index = 0;
+            self.scroll_offset = 0;
         }
     }
 
     pub fn clear_query(&mut self) {
         self.query.clear();
         self.selected_index = 0;
+        self.scroll_offset = 0;
     }
 
     pub fn push_char(&mut self, ch: char) {
         if !ch.is_control() {
             self.query.push(ch);
             self.selected_index = 0;
+            self.scroll_offset = 0;
         }
     }
 
     pub fn pop_char(&mut self) {
         self.query.pop();
         self.selected_index = 0;
+        self.scroll_offset = 0;
     }
 
     pub fn move_selection(&mut self, delta: isize) {
         let count = filter_entries(&self.entries, &self.query).len();
         if count == 0 {
             self.selected_index = 0;
+            self.scroll_offset = 0;
             return;
         }
         let cur = self.selected_index.min(count - 1) as isize;
         let next = (cur + delta).clamp(0, count as isize - 1) as usize;
         self.selected_index = next;
+
+        let max_rows = self.visible_rows.get().max(1);
+        if self.selected_index < self.scroll_offset {
+            self.scroll_offset = self.selected_index;
+        } else if self.selected_index >= self.scroll_offset + max_rows {
+            self.scroll_offset = self.selected_index + 1 - max_rows;
+        }
     }
 
     pub fn activate_selected(&self) -> Option<ShellCommand> {
         let filtered = filter_entries(&self.entries, &self.query);
-        let entry = filtered.get(self.selected_index).or_else(|| filtered.first())?;
+        let entry = filtered
+            .get(self.selected_index)
+            .or_else(|| filtered.first())?;
         Some(command_for_entry(entry))
     }
 
@@ -265,6 +308,7 @@ impl AppMenu {
         let list_bottom = (h - pad - footer_h - 6.0).max(list_top);
         let row_h = 34.0;
         let max_rows = ((list_bottom - list_top) / row_h).floor().max(1.0) as usize;
+        self.visible_rows.set(max_rows);
 
         let filtered = filter_entries(&self.entries, &self.query);
         let clamped_sel = if filtered.is_empty() {
@@ -272,18 +316,20 @@ impl AppMenu {
         } else {
             self.selected_index.min(filtered.len() - 1)
         };
+        let max_scroll = filtered.len().saturating_sub(max_rows);
+        let scroll = self.scroll_offset.min(max_scroll);
 
         let mut items = Vec::new();
         let mut hit_regions = Vec::new();
 
-        for (i, entry) in filtered.into_iter().take(max_rows).enumerate() {
+        for (i, entry) in filtered.into_iter().skip(scroll).take(max_rows).enumerate() {
             let y0 = list_top + i as f32 * row_h;
             let rect = RectF::new(pad, y0, w - pad, y0 + row_h - 3.0);
             hit_regions.push(HitRegion::new(rect, command_for_entry(entry)));
             items.push(AppMenuItemLayout {
                 entry: entry.clone(),
                 rect,
-                selected: i == clamped_sel,
+                selected: scroll + i == clamped_sel,
             });
         }
 
@@ -337,7 +383,22 @@ impl AppMenu {
             TextAlign::Left,
         );
 
-        // Application rows
+        // Application rows or empty state
+        if layout.items.is_empty() {
+            let empty_rect = RectF::new(
+                layout.search_rect.left,
+                layout.search_rect.bottom + 24.0,
+                layout.search_rect.right,
+                layout.search_rect.bottom + 60.0,
+            );
+            renderer.draw_text(
+                "No matching applications",
+                empty_rect,
+                p.text_muted,
+                TextStyle::Body,
+                TextAlign::Center,
+            );
+        }
         for item in &layout.items {
             let hovered = is_hovered(item.rect);
             let bg = if item.selected {
@@ -445,10 +506,7 @@ mod tests {
 
     #[test]
     fn scan_shortcuts_and_filter() {
-        let tmp = std::env::temp_dir().join(format!(
-            "canopy_menu_test_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("canopy_menu_test_{}", std::process::id()));
         let sub = tmp.join("Accessories");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(tmp.join("Firefox.lnk"), b"lnk").unwrap();
@@ -485,6 +543,8 @@ mod tests {
             ],
             query: String::new(),
             selected_index: 0,
+            scroll_offset: 0,
+            visible_rows: std::cell::Cell::new(12),
             hovered_point: None,
         };
 
@@ -520,5 +580,60 @@ mod tests {
                 args: vec![]
             })
         );
+    }
+
+    #[test]
+    fn walk_dir_respects_max_depth() {
+        let tmp = std::env::temp_dir().join(format!("canopy_depth_test_{}", std::process::id()));
+        let mut deep = tmp.clone();
+        for i in 1..=8 {
+            deep = deep.join(format!("d{}", i));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(tmp.join("Shallow.lnk"), b"lnk").unwrap();
+        std::fs::write(deep.join("TooDeep.lnk"), b"lnk").unwrap();
+
+        let scanned = scan_shortcuts_in_dirs(&[tmp.as_path()]);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].name, "Shallow");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_menu_scroll_offset_tracks_selection() {
+        let entries: Vec<AppEntry> = (0..20)
+            .map(|i| AppEntry {
+                name: format!("App {:02}", i),
+                path: format!("app{}.exe", i),
+                category: "System".to_string(),
+            })
+            .collect();
+        let mut menu = AppMenu {
+            entries,
+            query: String::new(),
+            selected_index: 0,
+            scroll_offset: 0,
+            visible_rows: std::cell::Cell::new(5),
+            hovered_point: None,
+        };
+
+        // Compact height -> only ~5 visible rows
+        let layout = menu.compute_layout(RectI::new(8, 40, 428, 300));
+        let visible = layout.items.len();
+        assert!((1..20).contains(&visible));
+
+        for _ in 0..visible {
+            menu.move_selection(1);
+        }
+        assert_eq!(menu.selected_index, visible);
+        assert_eq!(menu.scroll_offset, 1);
+
+        let scrolled_layout = menu.compute_layout(RectI::new(8, 40, 428, 300));
+        assert_eq!(scrolled_layout.items[0].entry.name, "App 01");
+        assert!(scrolled_layout
+            .items
+            .iter()
+            .any(|it| it.selected && it.entry.name == format!("App {:02}", visible)));
     }
 }

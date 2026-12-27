@@ -23,9 +23,7 @@ pub fn default_config_path() -> PathBuf {
     #[cfg(not(windows))]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            return PathBuf::from(xdg)
-                .join("canopy-shell")
-                .join("config.toml");
+            return PathBuf::from(xdg).join("canopy-shell").join("config.toml");
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
@@ -37,11 +35,28 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from("canopy-shell.toml")
 }
 
-/// Loads configuration from `path`, falling back to `AppConfig::default()` if the file does not exist.
+/// Loads configuration from `path`, falling back to `AppConfig::default()` if the file
+/// does not exist or cannot be parsed (logging a warning on read/parse errors).
 pub fn load_config(path: &Path) -> AppConfig {
     match fs::read_to_string(path) {
-        Ok(contents) => toml::from_str(&contents).unwrap_or_default(),
-        Err(_) => AppConfig::default(),
+        Ok(contents) => match toml::from_str(&contents) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!(
+                    "canopy-shell: warning: failed to parse config '{}': {err}; using defaults",
+                    path.display()
+                );
+                AppConfig::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+        Err(err) => {
+            eprintln!(
+                "canopy-shell: warning: failed to read config '{}': {err}; using defaults",
+                path.display()
+            );
+            AppConfig::default()
+        }
     }
 }
 
@@ -62,15 +77,22 @@ pub fn apply_cli_overrides(config: &mut AppConfig, args: &[String]) {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--mode" {
-            if let Some(val) = iter.next() {
-                match val.to_ascii_lowercase().as_str() {
+            match iter.next() {
+                Some(val) => match val.to_ascii_lowercase().as_str() {
                     "hybrid" | "hybrid-overlay" | "overlay" => {
                         config.mode = ShellMode::HybridOverlay;
                     }
                     "shell" | "true-shell" | "trueshell" => {
                         config.mode = ShellMode::TrueShell;
                     }
-                    _ => {}
+                    other => {
+                        eprintln!(
+                            "canopy-shell: warning: unrecognized --mode value '{other}' (expected 'hybrid' or 'true-shell')"
+                        );
+                    }
+                },
+                None => {
+                    eprintln!("canopy-shell: warning: --mode flag requires a value ('hybrid' or 'true-shell')");
                 }
             }
         }

@@ -117,6 +117,7 @@ pub fn hit_test<T: Clone>(regions: &[HitRegion<T>], x: f32, y: f32) -> Option<T>
 pub struct D2DRenderer {
     d2d_factory: windows::Win32::Graphics::Direct2D::ID2D1Factory,
     dwrite_factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    target_hwnd: Option<windows::Win32::Foundation::HWND>,
     target: Option<windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>,
     brush: Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>,
     fmt_body: windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
@@ -169,6 +170,7 @@ impl D2DRenderer {
             Ok(Self {
                 d2d_factory,
                 dwrite_factory,
+                target_hwnd: None,
                 target: None,
                 brush: None,
                 fmt_body,
@@ -195,8 +197,18 @@ impl D2DRenderer {
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-        if self.target.is_some() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDpiForWindow(hwnd: windows::Win32::Foundation::HWND) -> u32;
+        }
+
+        if self.target.is_some() && self.target_hwnd == Some(hwnd) {
             return Ok(());
+        }
+        if self.target_hwnd != Some(hwnd) {
+            self.target = None;
+            self.brush = None;
+            self.target_hwnd = None;
         }
 
         let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -219,10 +231,12 @@ impl D2DRenderer {
             let target = self
                 .d2d_factory
                 .CreateHwndRenderTarget(&props, &hwnd_props)?;
-            let brush = target.CreateSolidColorBrush(
-                &ColorRgba::from_hex(0xFFFFFF, 1.0).to_d2d(),
-                None,
-            )?;
+            let raw_dpi = GetDpiForWindow(hwnd);
+            let dpi = if raw_dpi > 0 { raw_dpi as f32 } else { 96.0 };
+            target.SetDpi(dpi, dpi);
+            let brush =
+                target.CreateSolidColorBrush(&ColorRgba::from_hex(0xFFFFFF, 1.0).to_d2d(), None)?;
+            self.target_hwnd = Some(hwnd);
             self.target = Some(target);
             self.brush = Some(brush);
         }
@@ -260,6 +274,7 @@ impl D2DRenderer {
                 if err.code().0 as u32 == 0x8899000C {
                     self.target = None;
                     self.brush = None;
+                    self.target_hwnd = None;
                 }
                 return Err(err);
             }
@@ -299,7 +314,13 @@ impl D2DRenderer {
         }
     }
 
-    pub fn stroke_rounded_rect(&self, rect: RectF, radius: f32, color: ColorRgba, stroke_width: f32) {
+    pub fn stroke_rounded_rect(
+        &self,
+        rect: RectF,
+        radius: f32,
+        color: ColorRgba,
+        stroke_width: f32,
+    ) {
         use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
         if let (Some(target), Some(brush)) = (&self.target, &self.brush) {
             self.set_brush_color(color);
@@ -377,6 +398,7 @@ impl D2DRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_badge(
         &self,
         rect: RectF,
@@ -391,7 +413,12 @@ impl D2DRenderer {
         if let Some(border_color) = border {
             self.stroke_rounded_rect(rect, radius, border_color, 1.0);
         }
-        self.draw_text(text, rect.inset(6.0, 0.0), text_color, style, TextAlign::Center);
+        let text_rect = if rect.width() >= 12.0 {
+            rect.inset(6.0, 0.0)
+        } else {
+            rect
+        };
+        self.draw_text(text, text_rect, text_color, style, TextAlign::Center);
     }
 
     pub fn draw_slider(
@@ -413,14 +440,16 @@ impl D2DRenderer {
         );
         self.fill_rounded_rect(track_rect, track_h * 0.5, track_color);
 
-        let fill_w = (rect.width() * clamped).max(track_h);
-        let fill_rect = RectF::new(
-            rect.left,
-            track_rect.top,
-            (rect.left + fill_w).min(rect.right),
-            track_rect.bottom,
-        );
-        self.fill_rounded_rect(fill_rect, track_h * 0.5, fill_color);
+        if clamped > 0.0 {
+            let fill_w = (rect.width() * clamped).max(track_h);
+            let fill_rect = RectF::new(
+                rect.left,
+                track_rect.top,
+                (rect.left + fill_w).min(rect.right),
+                track_rect.bottom,
+            );
+            self.fill_rounded_rect(fill_rect, track_h * 0.5, fill_color);
+        }
 
         let thumb_x = rect.left + rect.width() * clamped;
         self.fill_circle(thumb_x, cy, 7.0, thumb_color);
@@ -443,10 +472,7 @@ mod tests {
         assert!(r1.contains(10.0, 10.0));
         assert!(!r1.contains(100.0, 40.0));
 
-        let regions = vec![
-            HitRegion::new(r1, "first"),
-            HitRegion::new(r2, "second"),
-        ];
+        let regions = vec![HitRegion::new(r1, "first"), HitRegion::new(r2, "second")];
         // Overlapping point (60, 20) returns topmost ("second")
         assert_eq!(hit_test(&regions, 60.0, 20.0), Some("second"));
         assert_eq!(hit_test(&regions, 20.0, 20.0), Some("first"));
