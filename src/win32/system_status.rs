@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::state::{QuickSettingsState, ShellCommand};
@@ -14,14 +14,34 @@ pub const URI_NIGHT_LIGHT: &str = "ms-settings:nightlight";
 pub const URI_DND: &str = "ms-settings:quiethours";
 pub const URI_DISPLAY: &str = "ms-settings:display";
 
+#[derive(Debug, Default)]
+struct PollerShared {
+    state: QuickSettingsState,
+    brightness_generation: u64,
+}
+
+fn apply_polled_snapshot(
+    shared: &mut PollerShared,
+    polled: QuickSettingsState,
+    polled_generation: u64,
+) {
+    shared.state.battery_percent = polled.battery_percent;
+    shared.state.battery_charging = polled.battery_charging;
+    shared.state.battery_saver = polled.battery_saver;
+    shared.state.network_connected = polled.network_connected;
+    shared.state.wifi_enabled = polled.wifi_enabled;
+    shared.state.wifi_label = polled.wifi_label;
+    if shared.brightness_generation == polled_generation {
+        shared.state.brightness = polled.brightness;
+    }
+}
+
 /// Background-threaded Windows 11 system status poller and debounced brightness controller.
-/// The UI thread reads `snapshot()` without blocking on WMI or `netsh` subprocesses.
+/// The UI thread reads `poll()` without blocking on WMI or `netsh` subprocesses.
 pub struct SystemStatusPoller {
-    shared: Arc<Mutex<QuickSettingsState>>,
+    shared: Arc<Mutex<PollerShared>>,
     stop_flag: Arc<AtomicBool>,
     brightness_tx: Option<mpsc::Sender<u8>>,
-    poll_thread: Option<JoinHandle<()>>,
-    brightness_thread: Option<JoinHandle<()>>,
 }
 
 impl Default for SystemStatusPoller {
@@ -32,19 +52,22 @@ impl Default for SystemStatusPoller {
 
 impl SystemStatusPoller {
     pub fn new() -> Self {
-        let shared = Arc::new(Mutex::new(QuickSettingsState::default()));
+        let shared = Arc::new(Mutex::new(PollerShared::default()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (brightness_tx, brightness_rx) = mpsc::channel::<u8>();
 
         let poll_shared = Arc::clone(&shared);
         let poll_stop = Arc::clone(&stop_flag);
-        let poll_thread = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("canopy-status-poller".to_string())
             .spawn(move || {
                 let mut last_slow: Option<Instant> = None;
                 let slow_interval = Duration::from_secs(5);
                 while !poll_stop.load(Ordering::Relaxed) {
-                    let mut next = poll_shared.lock().map(|g| g.clone()).unwrap_or_default();
+                    let (mut next, start_gen) = poll_shared
+                        .lock()
+                        .map(|g| (g.state.clone(), g.brightness_generation))
+                        .unwrap_or_default();
 
                     poll_battery_into(&mut next);
                     let do_slow = last_slow
@@ -56,46 +79,39 @@ impl SystemStatusPoller {
                     }
 
                     if let Ok(mut guard) = poll_shared.lock() {
-                        // Preserve user-toggled flags while updating hardware-backed fields.
-                        guard.battery_percent = next.battery_percent;
-                        guard.battery_charging = next.battery_charging;
-                        guard.battery_saver = next.battery_saver;
-                        guard.network_connected = next.network_connected;
-                        guard.wifi_enabled = next.wifi_enabled;
-                        guard.wifi_label = next.wifi_label;
-                        guard.brightness = next.brightness;
+                        apply_polled_snapshot(&mut guard, next, start_gen);
                     }
 
                     thread::sleep(Duration::from_millis(500));
                 }
-            })
-            .ok();
+            });
 
         let bright_stop = Arc::clone(&stop_flag);
-        let brightness_thread = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("canopy-brightness-worker".to_string())
             .spawn(move || {
                 while !bright_stop.load(Ordering::Relaxed) {
-                    let Ok(mut latest) = brightness_rx.recv_timeout(Duration::from_millis(250))
-                    else {
-                        continue;
+                    let mut latest = match brightness_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(val) => val,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     // Debounce ~80 ms so rapid slider drags coalesce into one CIM call.
                     thread::sleep(Duration::from_millis(80));
                     while let Ok(newer) = brightness_rx.try_recv() {
                         latest = newer;
                     }
+                    if bright_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     apply_display_brightness_cim(latest);
                 }
-            })
-            .ok();
+            });
 
         Self {
             shared,
             stop_flag,
             brightness_tx: Some(brightness_tx),
-            poll_thread,
-            brightness_thread,
         }
     }
 
@@ -104,13 +120,13 @@ impl SystemStatusPoller {
     pub fn poll(&self, current: &QuickSettingsState) -> QuickSettingsState {
         let mut next = current.clone();
         if let Ok(guard) = self.shared.try_lock() {
-            next.battery_percent = guard.battery_percent;
-            next.battery_charging = guard.battery_charging;
-            next.battery_saver = guard.battery_saver;
-            next.network_connected = guard.network_connected;
-            next.wifi_enabled = guard.wifi_enabled;
-            next.wifi_label = guard.wifi_label.clone();
-            next.brightness = guard.brightness;
+            next.battery_percent = guard.state.battery_percent;
+            next.battery_charging = guard.state.battery_charging;
+            next.battery_saver = guard.state.battery_saver;
+            next.network_connected = guard.state.network_connected;
+            next.wifi_enabled = guard.state.wifi_enabled;
+            next.wifi_label = guard.state.wifi_label.clone();
+            next.brightness = guard.state.brightness;
         }
         next
     }
@@ -119,22 +135,18 @@ impl SystemStatusPoller {
     pub fn set_brightness(&self, level: u8) {
         let clamped = level.min(100);
         if let Ok(mut guard) = self.shared.lock() {
-            guard.brightness = clamped;
+            guard.brightness_generation = guard.brightness_generation.wrapping_add(1);
+            guard.state.brightness = clamped;
         }
         if let Some(tx) = &self.brightness_tx {
             let _ = tx.send(clamped);
         }
     }
 
+    /// Signals background worker threads to stop without blocking shell exit on slow WMI/CLI calls.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.brightness_tx.take();
-        if let Some(h) = self.poll_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.brightness_thread.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -356,5 +368,34 @@ mod tests {
             &ShellCommand::Retile,
             None
         ));
+    }
+
+    #[test]
+    fn brightness_generation_prevents_stale_poll_overwrite() {
+        let mut shared = PollerShared {
+            state: QuickSettingsState {
+                brightness: 90,
+                ..QuickSettingsState::default()
+            },
+            brightness_generation: 2,
+        };
+
+        // Simulate a slow poll that started at generation 1 and returned stale brightness 40.
+        let stale_poll = QuickSettingsState {
+            brightness: 40,
+            network_connected: true,
+            ..QuickSettingsState::default()
+        };
+        apply_polled_snapshot(&mut shared, stale_poll, 1);
+        assert_eq!(shared.state.brightness, 90);
+        assert!(shared.state.network_connected);
+
+        // When generation matches, polled brightness updates normally.
+        let fresh_poll = QuickSettingsState {
+            brightness: 55,
+            ..QuickSettingsState::default()
+        };
+        apply_polled_snapshot(&mut shared, fresh_poll, 2);
+        assert_eq!(shared.state.brightness, 55);
     }
 }

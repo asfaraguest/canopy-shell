@@ -182,11 +182,16 @@ impl KomorebiClient {
 
     /// Starts the Named Pipe server, fetches initial state, and spawns the `subscribe-pipe` loop.
     pub fn start(&self) {
-        if let Err(err) = validate_pipe_name(&self.pipe_name) {
-            eprintln!("[komorebi] refusing to start IPC: {err}");
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
-        if self.running.swap(true, Ordering::SeqCst) {
+        if let Err(err) = validate_pipe_name(&self.pipe_name) {
+            eprintln!("[komorebi] refusing to start IPC: {err}");
+            self.running.store(false, Ordering::SeqCst);
             return;
         }
 
@@ -204,6 +209,7 @@ impl KomorebiClient {
         {
             if let Ok(ev) = StopEvent::new() {
                 let stop_ev = Arc::new(ev);
+                let stop_ev_clear = Arc::clone(&stop_ev);
                 if let Ok(mut guard) = self.stop_event.lock() {
                     *guard = Some(Arc::clone(&stop_ev));
                 }
@@ -221,7 +227,12 @@ impl KomorebiClient {
                         on_update.as_ref(),
                     );
                     if let Ok(mut guard) = stop_slot.lock() {
-                        *guard = None;
+                        if guard
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &stop_ev_clear))
+                        {
+                            *guard = None;
+                        }
                     }
                 });
             }

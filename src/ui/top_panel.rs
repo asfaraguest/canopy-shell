@@ -252,7 +252,7 @@ impl TopPanel {
         rx -= bt_w + 4.0;
 
         // Wi-Fi / Airplane / Network
-        let network_online = qs.wifi_enabled || qs.network_connected || status.network_connected;
+        let network_online = qs.network_connected || status.network_connected;
         let (network_label, network_active) = if qs.airplane_mode {
             ("AIR".to_string(), false)
         } else if network_online {
@@ -724,5 +724,23 @@ mod tests {
             layout.bluetooth_rect.center_y(),
         );
         assert_eq!(bt_cmd, Some(ShellCommand::ToggleDrawer));
+    }
+
+    #[test]
+    fn network_disconnected_when_wifi_enabled_but_not_connected() {
+        let mut state = ShellRuntimeState::new(AppConfig::default());
+        state.quick_settings.wifi_enabled = true;
+        state.quick_settings.network_connected = false;
+        state.quick_settings.airplane_mode = false;
+
+        let panel = TopPanel::new();
+        let status = SystemStatus {
+            network_connected: false,
+            ..SystemStatus::default()
+        };
+        let layout = panel.compute_layout(RectI::new(0, 0, 1920, 32), &state, &status);
+
+        assert!(!layout.network_active);
+        assert_eq!(layout.network_label, "OFF");
     }
 }

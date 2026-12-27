@@ -118,6 +118,7 @@ pub struct D2DRenderer {
     d2d_factory: windows::Win32::Graphics::Direct2D::ID2D1Factory,
     dwrite_factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     target_hwnd: Option<windows::Win32::Foundation::HWND>,
+    target_dpi: f32,
     target: Option<windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>,
     brush: Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>,
     fmt_body: windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
@@ -171,6 +172,7 @@ impl D2DRenderer {
                 d2d_factory,
                 dwrite_factory,
                 target_hwnd: None,
+                target_dpi: 96.0,
                 target: None,
                 brush: None,
                 fmt_body,
@@ -202,8 +204,19 @@ impl D2DRenderer {
             fn GetDpiForWindow(hwnd: windows::Win32::Foundation::HWND) -> u32;
         }
 
-        if self.target.is_some() && self.target_hwnd == Some(hwnd) {
-            return Ok(());
+        let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if raw_dpi > 0 { raw_dpi as f32 } else { 96.0 };
+
+        if let Some(target) = &self.target {
+            if self.target_hwnd == Some(hwnd) {
+                if (self.target_dpi - dpi).abs() > f32::EPSILON {
+                    unsafe {
+                        target.SetDpi(dpi, dpi);
+                    }
+                    self.target_dpi = dpi;
+                }
+                return Ok(());
+            }
         }
         if self.target_hwnd != Some(hwnd) {
             self.target = None;
@@ -231,12 +244,11 @@ impl D2DRenderer {
             let target = self
                 .d2d_factory
                 .CreateHwndRenderTarget(&props, &hwnd_props)?;
-            let raw_dpi = GetDpiForWindow(hwnd);
-            let dpi = if raw_dpi > 0 { raw_dpi as f32 } else { 96.0 };
             target.SetDpi(dpi, dpi);
             let brush =
                 target.CreateSolidColorBrush(&ColorRgba::from_hex(0xFFFFFF, 1.0).to_d2d(), None)?;
             self.target_hwnd = Some(hwnd);
+            self.target_dpi = dpi;
             self.target = Some(target);
             self.brush = Some(brush);
         }

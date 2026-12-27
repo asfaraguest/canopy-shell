@@ -262,10 +262,12 @@ impl BottomDock {
             let target_exe = exe_basename(&app.exec).to_ascii_lowercase();
 
             let mut running_count = 0usize;
-            if let Some(ws) = state.komorebi.active_workspace() {
-                for win in &ws.windows {
-                    if exe_basename(&win.exe).eq_ignore_ascii_case(&target_exe) {
-                        running_count += 1;
+            if let Some(mon) = state.komorebi.active_monitor() {
+                for ws in &mon.workspaces {
+                    for win in &ws.windows {
+                        if exe_basename(&win.exe).eq_ignore_ascii_case(&target_exe) {
+                            running_count += 1;
+                        }
                     }
                 }
             }

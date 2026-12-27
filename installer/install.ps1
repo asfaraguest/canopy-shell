@@ -37,10 +37,12 @@ if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
 
 if ([string]::IsNullOrWhiteSpace($BinaryPath) -or -not (Test-Path -Path $BinaryPath -PathType Leaf)) {
     Write-Error "Could not locate canopy-shell.exe. Build with 'cargo build --release' or pass -BinaryPath."
+    exit 1
 }
 
 if ([System.IO.Path]::GetExtension($BinaryPath).ToLowerInvariant() -ne ".exe") {
     Write-Error "BinaryPath must point to a .exe file: $BinaryPath"
+    exit 1
 }
 
 if ([string]::IsNullOrWhiteSpace($Mode)) {
@@ -64,7 +66,10 @@ if ([string]::IsNullOrWhiteSpace($Mode)) {
     switch ($choice.Trim()) {
         "1" { $Mode = "Hybrid" }
         "2" { $Mode = "TrueShell" }
-        default { Write-Error "Invalid selection '$choice'. Aborting." }
+        default {
+            Write-Error "Invalid selection '$choice'. Aborting."
+            exit 1
+        }
     }
 }
 

@@ -129,9 +129,21 @@ fn startup_shortcut_path() -> PathBuf {
 }
 
 /// Escapes a string for use inside a PowerShell single-quoted literal (`'...'`).
+/// PowerShell treats ASCII `'` and Unicode curly single quotes (`\u{2018}`, `\u{2019}`,
+/// `\u{201A}`, `\u{201B}`) as single-quote delimiters, so all of them must be doubled.
 #[cfg(any(windows, test))]
 fn escape_ps_single_quoted(s: &str) -> String {
-    s.replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn find_shell_binary(override_path: Option<&Path>) -> Result<PathBuf, String> {
@@ -543,6 +555,10 @@ mod tests {
         assert_eq!(
             escape_ps_single_quoted("C:\\Users\\O'Connor\\canopy-shell.exe"),
             "C:\\Users\\O''Connor\\canopy-shell.exe"
+        );
+        assert_eq!(
+            escape_ps_single_quoted("C:\\\u{2018}a\u{2019}\u{201A}\u{201B}\\app.exe"),
+            "C:\\\u{2018}\u{2018}a\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}\\app.exe"
         );
     }
 }

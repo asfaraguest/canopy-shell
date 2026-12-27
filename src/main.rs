@@ -66,7 +66,9 @@ mod win_main {
     use canopy_shell::win32::appbar::{TopAppBar, APPBAR_CALLBACK_MSG};
     use canopy_shell::win32::desktop_window::{win_impl, HybridShellGuard};
     use canopy_shell::win32::system_status::{handle_quick_settings_command, SystemStatusPoller};
-    use canopy_shell::win32::{launch_shell_target, primary_monitor_rect};
+    use canopy_shell::win32::{
+        format_windows_args, launch_shell_target, primary_monitor_rect, validate_no_nul,
+    };
 
     const TIMER_TICK_ID: usize = 1;
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -121,6 +123,7 @@ mod win_main {
         status_poller: SystemStatusPoller,
         sys_status: SystemStatus,
         screen: RectI,
+        last_relayout_screen: RectI,
         hybrid_guard: HybridShellGuard,
         app_bar: Option<TopAppBar>,
         top_hwnd: HWND,
@@ -300,8 +303,13 @@ mod win_main {
             }
         }
 
-        fn relayout_for_display(&mut self, actions: &mut Vec<PendingAction>) {
-            self.screen = primary_monitor_rect();
+        fn relayout_for_display(&mut self, force: bool, actions: &mut Vec<PendingAction>) {
+            let new_screen = primary_monitor_rect();
+            if !force && new_screen == self.last_relayout_screen {
+                return;
+            }
+            self.screen = new_screen;
+            self.last_relayout_screen = new_screen;
             let top_r = if let Some(bar) = &mut self.app_bar {
                 bar.update_pos(self.screen, self.state.config.top_panel_height)
             } else {
@@ -420,9 +428,12 @@ mod win_main {
                     prefer_shell_execute,
                 } => {
                     if prefer_shell_execute {
-                        let joined = args.join(" ");
-                        if launch_with_shell_execute(&exec, &joined).is_err() {
-                            let _ = launch_shell_target(&exec, &args);
+                        if let (Ok(()), Ok(formatted)) =
+                            (validate_no_nul(&exec, "exec"), format_windows_args(&args))
+                        {
+                            if launch_with_shell_execute(&exec, &formatted).is_err() {
+                                let _ = launch_shell_target(&exec, &args);
+                            }
                         }
                     } else {
                         let _ = launch_shell_target(&exec, &args);
@@ -523,6 +534,7 @@ mod win_main {
             status_poller,
             sys_status: poll_system_status(),
             screen,
+            last_relayout_screen: screen,
             hybrid_guard,
             app_bar: Some(app_bar),
             top_hwnd,
@@ -660,7 +672,7 @@ mod win_main {
                 let code = wparam.0 as u32;
                 if code == ABN_POSCHANGED {
                     with_app_actions(|app, actions| {
-                        app.relayout_for_display(actions);
+                        app.relayout_for_display(true, actions);
                     });
                 } else if code == ABN_FULLSCREENAPP {
                     let fullscreen_active = lparam.0 != 0;
@@ -676,7 +688,7 @@ mod win_main {
             }
             WM_DISPLAYCHANGE | WM_SIZE => {
                 with_app_actions(|app, actions| {
-                    app.relayout_for_display(actions);
+                    app.relayout_for_display(false, actions);
                 });
                 LRESULT(0)
             }
