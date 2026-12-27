@@ -4,9 +4,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(windows)]
-use std::sync::atomic::AtomicIsize;
-
 use crate::komorebi::models::{Notification, State};
 use crate::state::KomorebiSnapshot;
 
@@ -98,13 +95,53 @@ impl PipeLineBuffer {
     }
 }
 
+#[cfg(windows)]
+struct StopEvent(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for StopEvent {}
+
+#[cfg(windows)]
+unsafe impl Sync for StopEvent {}
+
+#[cfg(windows)]
+impl StopEvent {
+    fn new() -> Result<Self, ()> {
+        use windows::Win32::System::Threading::CreateEventW;
+        unsafe { CreateEventW(None, true, false, None) }
+            .map(Self)
+            .map_err(|_| ())
+    }
+
+    fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    fn signal(&self) {
+        use windows::Win32::System::Threading::SetEvent;
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// Manages komorebi IPC: Named Pipe listener, `subscribe-pipe` supervisor, and `komorebic` commands.
 pub struct KomorebiClient {
     pipe_name: String,
     snapshot: Arc<Mutex<KomorebiSnapshot>>,
     running: Arc<AtomicBool>,
     #[cfg(windows)]
-    stop_event: Arc<AtomicIsize>,
+    stop_event: Arc<Mutex<Option<Arc<StopEvent>>>>,
     on_update: Option<SnapshotCallback>,
 }
 
@@ -115,7 +152,7 @@ impl KomorebiClient {
             snapshot: Arc::new(Mutex::new(KomorebiSnapshot::default())),
             running: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
-            stop_event: Arc::new(AtomicIsize::new(0)),
+            stop_event: Arc::new(Mutex::new(None)),
             on_update,
         }
     }
@@ -165,20 +202,29 @@ impl KomorebiClient {
         // Windows Named Pipe server thread with overlapped I/O + stop event cancellation.
         #[cfg(windows)]
         {
-            let pipe_path = self.full_pipe_path();
-            let snapshot = Arc::clone(&self.snapshot);
-            let running = Arc::clone(&self.running);
-            let stop_event = Arc::clone(&self.stop_event);
-            let on_update = self.on_update.clone();
-            thread::spawn(move || {
-                run_named_pipe_server(
-                    &pipe_path,
-                    &running,
-                    &stop_event,
-                    &snapshot,
-                    on_update.as_ref(),
-                );
-            });
+            if let Ok(ev) = StopEvent::new() {
+                let stop_ev = Arc::new(ev);
+                if let Ok(mut guard) = self.stop_event.lock() {
+                    *guard = Some(Arc::clone(&stop_ev));
+                }
+                let pipe_path = self.full_pipe_path();
+                let snapshot = Arc::clone(&self.snapshot);
+                let running = Arc::clone(&self.running);
+                let stop_slot = Arc::clone(&self.stop_event);
+                let on_update = self.on_update.clone();
+                thread::spawn(move || {
+                    run_named_pipe_server(
+                        &pipe_path,
+                        &running,
+                        stop_ev,
+                        &snapshot,
+                        on_update.as_ref(),
+                    );
+                    if let Ok(mut guard) = stop_slot.lock() {
+                        *guard = None;
+                    }
+                });
+            }
         }
 
         // Background `komorebic subscribe-pipe` supervisor with retry/reconnect.
@@ -219,14 +265,9 @@ impl KomorebiClient {
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
         #[cfg(windows)]
-        {
-            let raw = self.stop_event.load(Ordering::SeqCst);
-            if raw != 0 {
-                use windows::Win32::Foundation::HANDLE;
-                use windows::Win32::System::Threading::SetEvent;
-                unsafe {
-                    let _ = SetEvent(HANDLE(raw as *mut _));
-                }
+        if let Ok(guard) = self.stop_event.lock() {
+            if let Some(ev) = guard.as_ref() {
+                ev.signal();
             }
         }
     }
@@ -350,17 +391,55 @@ fn sleep_interruptible(running: &AtomicBool, total: Duration) {
 }
 
 #[cfg(windows)]
+unsafe fn cancel_and_wait_overlapped(
+    handle: windows::Win32::Foundation::HANDLE,
+    ov: &windows::Win32::System::IO::OVERLAPPED,
+) {
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+    let _ = CancelIoEx(handle, Some(ov));
+    let mut transferred: u32 = 0;
+    let _ = GetOverlappedResult(handle, ov, &mut transferred, true);
+}
+
+#[cfg(windows)]
+unsafe fn wait_overlapped_io(
+    handle: windows::Win32::Foundation::HANDLE,
+    ov: &windows::Win32::System::IO::OVERLAPPED,
+    stop_event: windows::Win32::Foundation::HANDLE,
+    io_event: windows::Win32::Foundation::HANDLE,
+) -> Option<u32> {
+    use windows::Win32::Foundation::{WAIT_EVENT, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+    use windows::Win32::System::IO::GetOverlappedResult;
+
+    let handles = [stop_event, io_event];
+    let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+    if wait == WAIT_OBJECT_0 {
+        cancel_and_wait_overlapped(handle, ov);
+        None
+    } else if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+        let mut transferred: u32 = 0;
+        if GetOverlappedResult(handle, ov, &mut transferred, false).is_ok() {
+            Some(transferred)
+        } else {
+            None
+        }
+    } else {
+        cancel_and_wait_overlapped(handle, ov);
+        None
+    }
+}
+
+#[cfg(windows)]
 fn run_named_pipe_server(
     pipe_path: &str,
     running: &AtomicBool,
-    stop_event_slot: &Arc<AtomicIsize>,
+    stop_event_arc: Arc<StopEvent>,
     snapshot: &Arc<Mutex<KomorebiSnapshot>>,
     on_update: Option<&SnapshotCallback>,
 ) {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, WAIT_OBJECT_0,
-    };
+    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         ReadFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND,
     };
@@ -368,31 +447,14 @@ fn run_named_pipe_server(
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
-    };
-    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+    use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
-    let Ok(stop_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
-        return;
-    };
     let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
-        unsafe {
-            let _ = CloseHandle(stop_event);
-        }
         return;
     };
 
-    stop_event_slot.store(stop_event.0 as isize, Ordering::SeqCst);
-    if !running.load(Ordering::SeqCst) {
-        stop_event_slot.store(0, Ordering::SeqCst);
-        unsafe {
-            let _ = CloseHandle(io_event);
-            let _ = CloseHandle(stop_event);
-        }
-        return;
-    }
-
+    let stop_event = stop_event_arc.handle();
     let wide_name: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
 
     while running.load(Ordering::SeqCst) {
@@ -425,20 +487,9 @@ fn run_named_pipe_server(
         let connected = match unsafe { ConnectNamedPipe(handle, Some(&mut connect_ov)) } {
             Ok(()) => true,
             Err(err) if err.code() == ERROR_PIPE_CONNECTED.into() => true,
-            Err(err) if err.code() == ERROR_IO_PENDING.into() => {
-                let handles = [stop_event, io_event];
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                if wait == WAIT_OBJECT_0 {
-                    unsafe {
-                        let _ = CancelIoEx(handle, Some(&connect_ov));
-                    }
-                    false
-                } else {
-                    let mut transferred: u32 = 0;
-                    unsafe { GetOverlappedResult(handle, &connect_ov, &mut transferred, false) }
-                        .is_ok()
-                }
-            }
+            Err(err) if err.code() == ERROR_IO_PENDING.into() => unsafe {
+                wait_overlapped_io(handle, &connect_ov, stop_event, io_event).is_some()
+            },
             Err(_) => false,
         };
 
@@ -459,30 +510,29 @@ fn run_named_pipe_server(
                     let _ = ResetEvent(io_event);
                 }
 
-                let mut bytes_read: u32 = 0;
-                let read_ok = match unsafe {
+                let bytes_read_opt = match unsafe {
                     ReadFile(handle, Some(&mut buf), None, Some(&mut read_ov))
                 } {
-                    Ok(()) => unsafe {
-                        GetOverlappedResult(handle, &read_ov, &mut bytes_read, false).is_ok()
-                    },
-                    Err(err) if err.code() == ERROR_IO_PENDING.into() => {
-                        let handles = [stop_event, io_event];
-                        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                        if wait == WAIT_OBJECT_0 {
-                            unsafe {
-                                let _ = CancelIoEx(handle, Some(&read_ov));
-                            }
-                            false
+                    Ok(()) => {
+                        let mut bytes_read: u32 = 0;
+                        if unsafe { GetOverlappedResult(handle, &read_ov, &mut bytes_read, false) }
+                            .is_ok()
+                        {
+                            Some(bytes_read)
                         } else {
-                            unsafe { GetOverlappedResult(handle, &read_ov, &mut bytes_read, false) }
-                                .is_ok()
+                            None
                         }
                     }
-                    Err(_) => false,
+                    Err(err) if err.code() == ERROR_IO_PENDING.into() => unsafe {
+                        wait_overlapped_io(handle, &read_ov, stop_event, io_event)
+                    },
+                    Err(_) => None,
                 };
 
-                if !read_ok || bytes_read == 0 {
+                let Some(bytes_read) = bytes_read_opt else {
+                    break;
+                };
+                if bytes_read == 0 {
                     break;
                 }
 
@@ -500,10 +550,9 @@ fn run_named_pipe_server(
         }
     }
 
-    stop_event_slot.store(0, Ordering::SeqCst);
+    drop(stop_event_arc);
     unsafe {
         let _ = CloseHandle(io_event);
-        let _ = CloseHandle(stop_event);
     }
 }
 

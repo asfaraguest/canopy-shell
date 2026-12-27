@@ -977,6 +977,7 @@ impl WindowsAudioEndpoint {
 #[cfg(windows)]
 impl Drop for WindowsAudioEndpoint {
     fn drop(&mut self) {
+        self.endpoint = None;
         if self.com_initialized {
             unsafe {
                 windows::Win32::System::Com::CoUninitialize();
