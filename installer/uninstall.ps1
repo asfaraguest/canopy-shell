@@ -20,6 +20,12 @@ if ($running) {
     $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
 }
 
+$InstalledExe = Join-Path $InstallDir "canopy-shell.exe"
+if (Test-Path -Path $InstalledExe -PathType Leaf) {
+    $p = Start-Process -FilePath $InstalledExe -ArgumentList "--restore" -PassThru
+    if (-not $p.WaitForExit(5000)) { $p.Kill() }
+}
+
 if (Test-Path -Path $StartupShortcut -PathType Leaf) {
     Remove-Item -Path $StartupShortcut -Force
     Write-Host "Removed Startup shortcut."

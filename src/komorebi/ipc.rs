@@ -1,6 +1,7 @@
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -204,6 +205,8 @@ impl KomorebiClient {
             }
         });
 
+        let pipe_connected = Arc::new(AtomicBool::new(false));
+
         // Windows Named Pipe server thread with overlapped I/O + stop event cancellation.
         #[cfg(windows)]
         {
@@ -218,6 +221,7 @@ impl KomorebiClient {
                 let running = Arc::clone(&self.running);
                 let stop_slot = Arc::clone(&self.stop_event);
                 let on_update = self.on_update.clone();
+                let connected_flag = Arc::clone(&pipe_connected);
                 thread::spawn(move || {
                     run_named_pipe_server(
                         &pipe_path,
@@ -225,6 +229,7 @@ impl KomorebiClient {
                         stop_ev,
                         &snapshot,
                         on_update.as_ref(),
+                        &connected_flag,
                     );
                     if let Ok(mut guard) = stop_slot.lock() {
                         if guard
@@ -251,6 +256,11 @@ impl KomorebiClient {
                     break;
                 }
 
+                if pipe_connected.load(Ordering::SeqCst) {
+                    sleep_interruptible(&running, Duration::from_secs(2));
+                    continue;
+                }
+
                 // Refresh state whenever we (re)connect.
                 if let Ok(snap) = Self::fetch_state() {
                     update_snapshot(&snapshot, on_update.as_ref(), snap);
@@ -258,8 +268,8 @@ impl KomorebiClient {
 
                 let mut cmd = komorebic_command(&["subscribe-pipe", &pipe_name]);
                 match cmd.status() {
-                    Ok(_) => {}
-                    Err(_) => {
+                    Ok(status) if status.success() => {}
+                    _ => {
                         // komorebic not found or komorebi not running yet; mark disconnected and retry.
                         if let Ok(mut guard) = snapshot.lock() {
                             guard.connected = false;
@@ -310,27 +320,27 @@ impl KomorebiClient {
     /// Focuses workspace by 0-based index (`komorebic focus-workspace <idx>`).
     pub fn focus_workspace(&self, index: usize) -> Result<(), String> {
         let idx_str = index.to_string();
-        run_komorebic(&["focus-workspace", &idx_str])
+        queue_komorebic(&["focus-workspace", &idx_str])
     }
 
     /// Cycles to the next layout (`komorebic cycle-layout next`).
     pub fn cycle_layout(&self) -> Result<(), String> {
-        run_komorebic(&["cycle-layout", "next"])
+        queue_komorebic(&["cycle-layout", "next"])
     }
 
     /// Toggles floating state for the focused window (`komorebic toggle-float`).
     pub fn toggle_float(&self) -> Result<(), String> {
-        run_komorebic(&["toggle-float"])
+        queue_komorebic(&["toggle-float"])
     }
 
     /// Retiles all managed windows (`komorebic retile`).
     pub fn retile(&self) -> Result<(), String> {
-        run_komorebic(&["retile"])
+        queue_komorebic(&["retile"])
     }
 
     /// Pauses or resumes komorebi tiling (`komorebic toggle-pause`).
     pub fn toggle_pause(&self) -> Result<(), String> {
-        run_komorebic(&["toggle-pause"])
+        queue_komorebic(&["toggle-pause"])
     }
 }
 
@@ -391,6 +401,25 @@ fn run_komorebic(args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Runs commands in order on one worker thread so the UI never waits for `komorebic`.
+fn queue_komorebic(args: &[&str]) -> Result<(), String> {
+    static QUEUE: OnceLock<Sender<Vec<String>>> = OnceLock::new();
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = channel::<Vec<String>>();
+        thread::spawn(move || {
+            for args in rx {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                if let Err(err) = run_komorebic(&args) {
+                    eprintln!("[komorebi] {err}");
+                }
+            }
+        });
+        tx
+    });
+    tx.send(args.iter().map(|a| a.to_string()).collect())
+        .map_err(|e| e.to_string())
+}
+
 fn sleep_interruptible(running: &AtomicBool, total: Duration) {
     let step = Duration::from_millis(100);
     let mut elapsed = Duration::ZERO;
@@ -448,6 +477,7 @@ fn run_named_pipe_server(
     stop_event_arc: Arc<StopEvent>,
     snapshot: &Arc<Mutex<KomorebiSnapshot>>,
     on_update: Option<&SnapshotCallback>,
+    pipe_connected: &AtomicBool,
 ) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE};
@@ -456,7 +486,7 @@ fn run_named_pipe_server(
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
     use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -473,7 +503,7 @@ fn run_named_pipe_server(
             CreateNamedPipeW(
                 PCWSTR(wide_name.as_ptr()),
                 PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 0,
                 65536,
@@ -507,6 +537,7 @@ fn run_named_pipe_server(
         if connected && running.load(Ordering::SeqCst) {
             let mut line_buf = PipeLineBuffer::new();
             let mut buf = [0u8; 8192];
+            pipe_connected.store(true, Ordering::SeqCst);
 
             loop {
                 if !running.load(Ordering::SeqCst) {
@@ -555,6 +586,7 @@ fn run_named_pipe_server(
             }
         }
 
+        pipe_connected.store(false, Ordering::SeqCst);
         unsafe {
             let _ = DisconnectNamedPipe(handle);
             let _ = CloseHandle(handle);

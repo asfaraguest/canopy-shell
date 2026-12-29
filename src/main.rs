@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use canopy_shell::config::{apply_cli_overrides, default_config_path, load_config};
 use canopy_shell::state::AppConfig;
 
@@ -20,8 +22,33 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    if let Err(err) = win_main::run(load_runtime_config()) {
+    use canopy_shell::state::ShellMode;
+    use canopy_shell::win32::{desktop_window, fall_back_to_explorer};
+
+    if std::env::args().any(|a| a == "--restore") {
+        desktop_window::force_restore();
+        return;
+    }
+    canopy_shell::win32::enable_dpi_awareness();
+    let cfg = load_runtime_config();
+    let true_shell = cfg.mode == ShellMode::TrueShell;
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        if std::thread::current().name() == Some("main") {
+            desktop_window::restore_if_stale();
+            if true_shell {
+                fall_back_to_explorer();
+            }
+        }
+    }));
+
+    if let Err(err) = win_main::run(cfg) {
         eprintln!("canopy-shell fatal error: {err}");
+        if true_shell {
+            fall_back_to_explorer();
+        }
         std::process::exit(1);
     }
 }
@@ -67,7 +94,8 @@ mod win_main {
     use canopy_shell::win32::desktop_window::{win_impl, HybridShellGuard};
     use canopy_shell::win32::system_status::{handle_quick_settings_command, SystemStatusPoller};
     use canopy_shell::win32::{
-        format_windows_args, launch_shell_target, primary_monitor_rect, validate_no_nul,
+        dpi_scale, format_windows_args, launch_shell_target, primary_monitor_rect, to_logical,
+        to_physical, validate_no_nul,
     };
 
     const TIMER_TICK_ID: usize = 1;
@@ -274,6 +302,7 @@ mod win_main {
             self.state.app_menu_open = open;
             if open {
                 self.state.drawer_open = false;
+                self.ui.app_menu.rescan();
                 self.ui.app_menu.clear_query();
                 actions.push(PendingAction::ShowWindow(self.drawer_hwnd, SW_HIDE.0));
                 actions.push(PendingAction::ShowWindow(self.menu_hwnd, SW_SHOW.0));
@@ -386,10 +415,10 @@ mod win_main {
                     let _ = SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
-                        rect.left,
-                        rect.top,
-                        rect.width().max(1),
-                        rect.height().max(1),
+                        to_physical(rect.left),
+                        to_physical(rect.top),
+                        to_physical(rect.width()).max(1),
+                        to_physical(rect.height()).max(1),
                         flags,
                     );
                 },
@@ -460,9 +489,6 @@ mod win_main {
         komorebi.start();
 
         let mut state = ShellRuntimeState::new(config.clone());
-        if let Ok(initial) = KomorebiClient::fetch_state() {
-            state.komorebi = initial;
-        }
 
         let ui = CanopyUi::new(&config);
         let mut audio = WindowsAudioEndpoint::new().ok();
@@ -473,7 +499,12 @@ mod win_main {
             }
         }
 
-        let _desktop_hwnd = win_impl::create_desktop_layer_window(screen)?;
+        let _desktop_hwnd = win_impl::create_desktop_layer_window(RectI::new(
+            0,
+            0,
+            to_physical(screen.right),
+            to_physical(screen.bottom),
+        ))?;
 
         let top_r = top_panel_rect(screen, &ui.theme.metrics);
         let dock_r = dock_rect(
@@ -610,10 +641,10 @@ mod win_main {
                 class_name,
                 title,
                 WS_POPUP,
-                rect.left,
-                rect.top,
-                rect.width().max(1),
-                rect.height().max(1),
+                to_physical(rect.left),
+                to_physical(rect.top),
+                to_physical(rect.width()).max(1),
+                to_physical(rect.height()).max(1),
                 None,
                 None,
                 hinstance,
@@ -641,7 +672,7 @@ mod win_main {
     fn lparam_xy(lparam: LPARAM) -> (f32, f32) {
         let x = (lparam.0 & 0xFFFF) as i16 as f32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-        (x, y)
+        (x / dpi_scale(), y / dpi_scale())
     }
 
     unsafe extern "system" fn top_panel_wndproc(
@@ -654,17 +685,33 @@ mod win_main {
             WM_TIMER if wparam.0 == TIMER_TICK_ID => {
                 let mut pt = POINT::default();
                 let cursor = if GetCursorPos(&mut pt).is_ok() {
-                    Some((pt.x, pt.y))
+                    Some((to_logical(pt.x), to_logical(pt.y)))
                 } else {
                     None
                 };
                 with_app_actions(|app, actions| {
+                    let before = (
+                        app.state.komorebi.clone(),
+                        app.state.master_volume,
+                        app.state.muted,
+                        app.state.quick_settings.clone(),
+                        app.sys_status.clone(),
+                    );
                     app.sync_komorebi();
                     app.sync_audio();
                     app.sync_quick_settings();
                     app.sys_status = poll_system_status();
                     actions.push(app.compute_dock_action(cursor));
-                    app.queue_invalidate_all(actions);
+                    let after = (
+                        app.state.komorebi.clone(),
+                        app.state.master_volume,
+                        app.state.muted,
+                        app.state.quick_settings.clone(),
+                        app.sys_status.clone(),
+                    );
+                    if before != after {
+                        app.queue_invalidate_all(actions);
+                    }
                 });
                 LRESULT(0)
             }

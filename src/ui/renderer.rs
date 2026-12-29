@@ -234,8 +234,8 @@ impl D2DRenderer {
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U {
-                width: width.max(1),
-                height: height.max(1),
+                width: ((width as f32 * dpi / 96.0).round() as u32).max(1),
+                height: ((height as f32 * dpi / 96.0).round() as u32).max(1),
             },
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };

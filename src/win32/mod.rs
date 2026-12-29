@@ -4,19 +4,71 @@ pub mod system_status;
 
 use crate::state::RectI;
 
-/// Returns the primary monitor bounds in screen coordinates.
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn SetProcessDPIAware() -> i32;
+    fn GetDpiForSystem() -> u32;
+}
+
+/// Call once, before creating any window.
+pub fn enable_dpi_awareness() {
+    #[cfg(windows)]
+    unsafe {
+        SetProcessDPIAware();
+    }
+}
+
+/// System scale factor (1.0 = 96 DPI).
+pub fn dpi_scale() -> f32 {
+    #[cfg(windows)]
+    {
+        unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0
+    }
+    #[cfg(not(windows))]
+    {
+        1.0
+    }
+}
+
+pub fn to_physical(v: i32) -> i32 {
+    (v as f32 * dpi_scale()).round() as i32
+}
+
+pub fn to_logical(v: i32) -> i32 {
+    (v as f32 / dpi_scale()).round() as i32
+}
+
+/// Returns the primary monitor bounds in 96-DPI units.
 pub fn primary_monitor_rect() -> RectI {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
         let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        RectI::new(0, 0, w.max(800), h.max(600))
+        RectI::new(0, 0, to_logical(w).max(800), to_logical(h).max(600))
     }
     #[cfg(not(windows))]
     {
         RectI::new(0, 0, 1920, 1080)
     }
+}
+
+/// TrueShell safety net: drops the per-user shell override and starts Explorer.
+#[cfg(windows)]
+pub fn fall_back_to_explorer() {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, HKEY_CURRENT_USER};
+
+    unsafe {
+        let _ = RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
+            w!("Shell"),
+        );
+    }
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let _ = std::process::Command::new(std::path::Path::new(&windir).join("explorer.exe")).spawn();
 }
 
 /// Validates that a string contains no embedded NUL (`\0`) bytes.

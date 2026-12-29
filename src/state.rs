@@ -63,16 +63,26 @@ pub struct PinnedApp {
 /// Configuration for the bottom dock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockConfig {
+    #[serde(default)]
     pub auto_hide: bool,
+    #[serde(default = "default_intellihide")]
     pub intellihide: bool,
     #[serde(default = "default_dock_height")]
     pub height: i32,
-    #[serde(default)]
+    #[serde(default = "default_pinned_apps")]
     pub pinned_apps: Vec<PinnedApp>,
 }
 
 const fn default_dock_height() -> i32 {
     52
+}
+
+const fn default_intellihide() -> bool {
+    true
+}
+
+fn default_pinned_apps() -> Vec<PinnedApp> {
+    DockConfig::default().pinned_apps
 }
 
 impl Default for DockConfig {

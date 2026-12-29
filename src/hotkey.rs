@@ -33,7 +33,12 @@ pub fn register_shell_hotkeys(hwnd: windows::Win32::Foundation::HWND) -> Vec<i32
 
     let mut registered = Vec::new();
     for (id, mods, vk) in bindings {
-        let ok = unsafe { RegisterHotKey(hwnd, id, mods, vk) }.is_ok();
+        let mut ok = unsafe { RegisterHotKey(hwnd, id, mods, vk) }.is_ok();
+        if !ok && id != HOTKEY_EMERGENCY_EXIT {
+            // Win+A / Win+E belong to Explorer: fall back to Ctrl+Alt+Shift+A / E.
+            let alt = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+            ok = unsafe { RegisterHotKey(hwnd, id, alt, vk) }.is_ok();
+        }
         if ok {
             registered.push(id);
         } else {

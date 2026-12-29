@@ -10,16 +10,20 @@ impl HybridShellGuard {
     pub fn enter(mode: ShellMode) -> Self {
         let active = mode == ShellMode::HybridOverlay;
         if active {
+            // A leftover marker means the last run never restored: keep its original value.
+            let was_hidden = read_marker().unwrap_or_else(desktop_icons_hidden);
+            write_marker(was_hidden);
             set_windows_taskbar_visible(false);
             set_desktop_icons_visible(false);
+        } else {
+            restore_if_stale();
         }
         Self { active }
     }
 
     pub fn restore(&mut self) {
         if self.active {
-            set_windows_taskbar_visible(true);
-            set_desktop_icons_visible(true);
+            force_restore();
             self.active = false;
         }
     }
@@ -28,6 +32,54 @@ impl HybridShellGuard {
 impl Drop for HybridShellGuard {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+fn marker_path() -> std::path::PathBuf {
+    crate::config::default_config_path().with_file_name("hidden.marker")
+}
+
+fn read_marker() -> Option<bool> {
+    std::fs::read_to_string(marker_path())
+        .ok()
+        .map(|s| s.trim() == "1")
+}
+
+fn write_marker(icons_were_hidden: bool) {
+    let path = marker_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, if icons_were_hidden { "1" } else { "0" });
+}
+
+/// Shows the taskbar and puts desktop icons back to their original setting.
+pub fn force_restore() {
+    let was_hidden = read_marker().unwrap_or(false);
+    set_windows_taskbar_visible(true);
+    set_desktop_icons_visible(!was_hidden);
+    let _ = std::fs::remove_file(marker_path());
+}
+
+/// Restores only if an earlier run left the marker behind.
+pub fn restore_if_stale() {
+    if read_marker().is_some() {
+        force_restore();
+    }
+}
+
+fn desktop_icons_hidden() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{SHGetSetSettings, SHELLSTATEA, SSF_HIDEICONS};
+        let mut state = SHELLSTATEA::default();
+        unsafe { SHGetSetSettings(Some(&mut state), SSF_HIDEICONS, false) };
+        let bits = state._bitfield1;
+        bits & (1 << 12) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 

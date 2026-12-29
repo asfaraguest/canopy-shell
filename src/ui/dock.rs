@@ -140,6 +140,14 @@ pub fn any_window_occupies_dock(snapshot: &KomorebiSnapshot, dock_screen_rect: R
     };
     ws.windows.iter().any(|win| {
         win.rect
+            .map(|r| {
+                RectI::new(
+                    crate::win32::to_logical(r.left),
+                    crate::win32::to_logical(r.top),
+                    crate::win32::to_logical(r.right),
+                    crate::win32::to_logical(r.bottom),
+                )
+            })
             .map(|r| r.width() > 0 && r.height() > 0 && r.intersects(&dock_screen_rect))
             .unwrap_or(false)
     })

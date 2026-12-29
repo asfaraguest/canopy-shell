@@ -55,6 +55,7 @@ impl TopAppBar {
 
     #[cfg(windows)]
     pub fn update_pos(&mut self, monitor_rect: RectI, height: i32) -> RectI {
+        use crate::win32::{to_logical, to_physical};
         use windows::Win32::Foundation::{LPARAM, RECT};
         use windows::Win32::UI::Shell::{
             SHAppBarMessage, ABE_TOP, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA,
@@ -76,20 +77,25 @@ impl TopAppBar {
             uCallbackMessage: APPBAR_CALLBACK_MSG,
             uEdge: ABE_TOP,
             rc: RECT {
-                left: monitor_rect.left,
-                top: monitor_rect.top,
-                right: monitor_rect.right,
-                bottom: monitor_rect.top + height,
+                left: to_physical(monitor_rect.left),
+                top: to_physical(monitor_rect.top),
+                right: to_physical(monitor_rect.right),
+                bottom: to_physical(monitor_rect.top + height),
             },
             lParam: LPARAM(0),
         };
 
         unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            abd.rc.bottom = abd.rc.top + height;
+            abd.rc.bottom = abd.rc.top + to_physical(height);
             SHAppBarMessage(ABM_SETPOS, &mut abd);
         }
-        self.rect = RectI::new(abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
+        self.rect = RectI::new(
+            to_logical(abd.rc.left),
+            to_logical(abd.rc.top),
+            to_logical(abd.rc.right),
+            to_logical(abd.rc.bottom),
+        );
         self.rect
     }
 

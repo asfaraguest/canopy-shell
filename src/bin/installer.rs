@@ -455,6 +455,11 @@ mod win_ops {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
 
+        let installed = inst_dir.join("canopy-shell.exe");
+        if installed.is_file() {
+            let _ = Command::new(installed).arg("--restore").status();
+        }
+
         let shortcut = super::startup_shortcut_path();
         if shortcut.exists() {
             let _ = fs::remove_file(&shortcut);

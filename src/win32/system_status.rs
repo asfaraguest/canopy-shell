@@ -62,7 +62,7 @@ impl SystemStatusPoller {
             .name("canopy-status-poller".to_string())
             .spawn(move || {
                 let mut last_slow: Option<Instant> = None;
-                let slow_interval = Duration::from_secs(5);
+                let slow_interval = Duration::from_secs(30);
                 while !poll_stop.load(Ordering::Relaxed) {
                     let (mut next, start_gen) = poll_shared
                         .lock()
@@ -165,36 +165,27 @@ pub fn handle_quick_settings_command(
 ) -> bool {
     match cmd {
         ShellCommand::ToggleWifi => {
-            state.wifi_enabled = !state.wifi_enabled;
             let _ = launch_shell_target(URI_WIFI, &[]);
             true
         }
         ShellCommand::ToggleBluetooth => {
-            state.bluetooth_enabled = !state.bluetooth_enabled;
             let _ = launch_shell_target(URI_BLUETOOTH, &[]);
             true
         }
         ShellCommand::ToggleAirplaneMode => {
-            state.airplane_mode = !state.airplane_mode;
-            if state.airplane_mode {
-                state.wifi_enabled = false;
-                state.bluetooth_enabled = false;
-            }
             let _ = launch_shell_target(URI_AIRPLANE, &[]);
             true
         }
         ShellCommand::ToggleBatterySaver => {
-            state.battery_saver = !state.battery_saver;
             let _ = launch_shell_target(URI_BATTERY_SAVER, &[]);
             true
         }
         ShellCommand::ToggleNightLight => {
-            state.night_light = !state.night_light;
             let _ = launch_shell_target(URI_NIGHT_LIGHT, &[]);
             true
         }
         ShellCommand::ToggleDnd => {
-            state.dnd_enabled = !state.dnd_enabled;
+            let _ = launch_shell_target(URI_DND, &[]);
             true
         }
         ShellCommand::SetBrightness(level) => {
@@ -345,7 +336,7 @@ mod tests {
             &ShellCommand::ToggleDnd,
             None
         ));
-        assert!(qs.dnd_enabled);
+        assert!(!qs.dnd_enabled);
 
         assert!(handle_quick_settings_command(
             &mut qs,
@@ -359,9 +350,7 @@ mod tests {
             &ShellCommand::ToggleAirplaneMode,
             None
         ));
-        assert!(qs.airplane_mode);
-        assert!(!qs.wifi_enabled);
-        assert!(!qs.bluetooth_enabled);
+        assert!(!qs.airplane_mode);
 
         assert!(!handle_quick_settings_command(
             &mut qs,
